@@ -109,8 +109,14 @@ class _FakeDRPCPage:
     def cancel_failover_dialog(self):
         pass
 
-    def initiate_failover_dialog(self):
+    def click_failover_initiate(self):
         self._state = dict(_HEALTHY_SECONDARY_POST_FAILOVER)
+
+    def wait_for_failover_dialog_closed(self):
+        pass
+
+    def wait_for_relocate_dialog_closed(self):
+        pass
 
     def wait_for_failover_progress_state(self, name):
         pass
@@ -130,7 +136,7 @@ class _FakeDRPCPage:
     def assert_relocate_dialog_contents(self):
         pass
 
-    def initiate_relocate_dialog(self):
+    def click_relocate_initiate(self):
         self._state = dict(_HEALTHY_PRIMARY_POST_RELOCATE)
 
     def wait_for_relocate_complete_state(self, name, *, expected_cluster, timeout_ms):
@@ -234,6 +240,10 @@ def _patch_common(
         sanity,
         "_get_drpc_protected_condition",
         lambda: {
+            "preferred_cluster": "ocp-primary",
+            "failover_cluster": "ocp-secondary"
+            if backend_phase == "FailedOver"
+            else "",
             "phase": backend_phase,
             "progression": "",
             "protected": "True",
@@ -835,7 +845,7 @@ def test_pre_dialog_and_initiate_failures_are_blocked(
     method = (
         f"assert_{phase}_dialog_contents"
         if failure_method == "dialog"
-        else f"initiate_{phase}_dialog"
+        else f"click_{phase}_initiate"
     )
 
     def fail(self, *a, **kw):
@@ -963,3 +973,158 @@ def test_resumed_failover_validation_is_relocate_precondition(monkeypatch):
     assert client.outcome_for_parent("VIRTDR-392") is None
     assert client.outcome_for_parent("VIRTDR-389") == "5"
     assert len(client.created) == 1
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+@pytest.mark.parametrize("phase", ["failover", "relocate"])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_popup_close_failure_after_click_is_fail(
+    monkeypatch, force_full, phase, blocked
+):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED=str(blocked).lower())
+
+    def fail(self):
+        raise AssertionError("popup stayed open after successful click")
+
+    monkeypatch.setattr(_FakeDRPCPage, f"wait_for_{phase}_dialog_closed", fail)
+    with pytest.raises(AssertionError, match="popup stayed open"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    parent = "VIRTDR-392" if phase == "failover" else "VIRTDR-389"
+    assert client.outcome_for_parent(parent) == "4"
+    assert sum(fields["parent"]["key"] == parent for _, fields in client.created) == 1
+    if phase == "relocate":
+        assert client.outcome_for_parent("VIRTDR-392") == "3"
+    else:
+        assert client.outcome_for_parent("VIRTDR-389") is None
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+def test_startup_pytest_fail_reports_blocked_preserves_original(
+    monkeypatch, force_full
+):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+    original = []
+
+    def fail():
+        try:
+            pytest.fail("OLTP precondition failed")
+        except pytest.fail.Exception as exc:
+            original.append(exc)
+            raise
+
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", fail)
+    with pytest.raises(pytest.fail.Exception) as caught:
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    assert caught.value is original[0]
+    assert client.outcome_for_parent("VIRTDR-392") == "5"
+    assert len(client.created) == 1
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        None,
+        {},
+        {"phase": "Deployed"},
+        {"phase": "Relocated", "preferred_cluster": "ocp-primary"},
+        {"phase": "Deployed", "preferred_cluster": "ocp-secondary"},
+    ],
+)
+def test_startup_unknown_state_never_defaults_to_failover(monkeypatch, backend):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+
+    def fail():
+        pytest.fail("startup failed before UI state")
+
+    def read_state():
+        if backend is None:
+            raise AssertionError("hub unreachable")
+        return backend
+
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", fail)
+    monkeypatch.setattr(sanity, "_get_drpc_protected_condition", read_state)
+    with pytest.raises(pytest.fail.Exception, match="startup failed"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    assert client.calls == []
+
+
+def test_startup_failed_over_state_attributes_relocate(monkeypatch):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_SECONDARY_POST_FAILOVER,
+        backend_phase="FailedOver",
+        client=client,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+
+    def fail():
+        pytest.fail("startup relocate precondition")
+
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", fail)
+    with pytest.raises(pytest.fail.Exception, match="startup relocate"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    assert client.outcome_for_parent("VIRTDR-392") is None
+    assert client.outcome_for_parent("VIRTDR-389") == "5"
+    assert len(client.created) == 1
+
+
+@pytest.mark.parametrize(
+    "failure", [pytest.skip.Exception("skip"), KeyboardInterrupt()]
+)
+def test_startup_skip_and_interrupt_never_enter_reporting(monkeypatch, failure):
+    from unittest.mock import Mock
+
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+    read = Mock(side_effect=AssertionError("must not read for skips or interrupts"))
+    monkeypatch.setattr(sanity, "_get_drpc_protected_condition", read)
+
+    def fail():
+        raise failure
+
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", fail)
+    with pytest.raises(type(failure)) as caught:
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    assert caught.value is failure
+    read.assert_not_called()
+    assert client.calls == []

@@ -127,13 +127,17 @@ with jira_test_case_result(
   original exception unmodified.
 - PASS and FAIL results require a real DR action to have been initiated.
   Both adaptive/resume and force-full flows track an initiation flag.
-  A precondition failure can never report FAIL.
+  The initiation flag is set immediately after the Initiate click succeeds,
+  before waiting for the popup to close. A popup-close failure therefore reports
+  FAIL; failures before a successful click can only report optional BLOCKED.
 - `JIRA_REPORT_BLOCKED=false` is the default: precondition failures create
   no result. Set it to `true` (alongside `JIRA_REPORT_RESULTS=true`) to
   report **BLOCKED** for the affected scenario before initiation. Dialog,
   baseline, initial state, and startup preconditions are included. Startup
-  failures are attributed to failover until resume state identifies the next
-  scenario. Resuming after failover attributes validation/precondition failures
+  failures are attributed only when read-only DRPC state establishes the next
+  scenario; unavailable or ambiguous state suppresses scenario-specific reporting.
+  Both ordinary exceptions and `pytest.fail()` are handled; skips and interrupts
+  are excluded. Resuming after failover attributes validation/precondition failures
   to relocate; phases already completed on resume are never marked PASS/FAIL.
   BLOCKED reporting preserves the original exception even in strict mode.
 - Each reporter reports at most once (a second close is a no-op), so an

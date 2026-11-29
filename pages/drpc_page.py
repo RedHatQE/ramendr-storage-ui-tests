@@ -356,12 +356,21 @@ class DRPCPage(BasePage):
         ).not_to_be_visible(timeout=10_000)
 
     def initiate_failover_dialog(self):
-        """Initiate failover from popup and assert popup closes."""
+        """Initiate failover and wait for the popup to close."""
+        self.click_failover_initiate()
+        self.wait_for_failover_dialog_closed()
+
+    def click_failover_initiate(self):
+        """Click Initiate without waiting, so callers can record initiation."""
         dialog = self.page.locator("[role='dialog']:visible").first
         initiate_btn = dialog.get_by_role(
             "button", name=re.compile(r"^\s*Initiate\s*$", re.IGNORECASE)
         )
         initiate_btn.click()
+
+    def wait_for_failover_dialog_closed(self):
+        """Wait for the initiated failover popup to close."""
+        dialog = self.page.locator("[role='dialog']:visible").first
         expect(
             dialog,
             "Failover popup did not close after Initiate",
@@ -403,12 +412,21 @@ class DRPCPage(BasePage):
         ).to_be_visible(timeout=10_000)
 
     def initiate_relocate_dialog(self):
-        """Initiate relocate from popup and assert popup closes."""
+        """Initiate relocate and wait for the popup to close."""
+        self.click_relocate_initiate()
+        self.wait_for_relocate_dialog_closed()
+
+    def click_relocate_initiate(self):
+        """Click Initiate without waiting, so callers can record initiation."""
         dialog = self.page.locator("[role='dialog']:visible").first
         initiate_btn = dialog.get_by_role(
             "button", name=re.compile(r"^\s*Initiate\s*$", re.IGNORECASE)
         )
         initiate_btn.click()
+
+    def wait_for_relocate_dialog_closed(self):
+        """Wait for the initiated relocate popup to close."""
+        dialog = self.page.locator("[role='dialog']:visible").first
         expect(
             dialog,
             "Relocate popup did not close after Initiate",

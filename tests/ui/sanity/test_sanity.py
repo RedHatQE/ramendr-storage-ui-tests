@@ -137,8 +137,32 @@ def _jira_reporting_setup() -> tuple[JiraClient | None, JiraReportingConfig, str
     return client, config, get_session_run_id(config)
 
 
+def _startup_precondition_scenario() -> str | None:
+    """Use read-only backend state when startup failed before UI state was known."""
+    try:
+        config = reporting_config_from_env()
+        if not (config.report_results and config.report_blocked):
+            return None
+        state = _get_drpc_protected_condition()
+        if (
+            state.get("phase") == "Deployed"
+            and state.get("preferred_cluster") == "ocp-primary"
+        ):
+            return "failover_primary_to_secondary"
+        if (
+            not _FORCE_FULL_SANITY
+            and state.get("phase") == "FailedOver"
+            and state.get("failover_cluster") == "ocp-secondary"
+        ):
+            return "relocate_secondary_to_primary"
+    except (Exception, pytest.fail.Exception):
+        # Unavailable/invalid state cannot identify a scenario. Never infer one.
+        return None
+    return None
+
+
 def _report_startup_precondition_failure(
-    scenario_key: str | None, exc: Exception
+    scenario_key: str | None, exc: Exception | pytest.fail.Exception
 ) -> None:
     """Attribute startup failures to the next planned scenario, when enabled."""
     if scenario_key is None:
@@ -161,7 +185,7 @@ def _report_startup_precondition_failure(
             config=config,
             test_function=_JIRA_TEST_FUNCTION,
         ).start().close_precondition_failure(exc)
-    except Exception:
+    except (Exception, pytest.fail.Exception):
         # Never replace the original sanity exception with a reporting failure.
         import logging
 
@@ -802,6 +826,8 @@ def _get_drpc_protected_condition() -> dict[str, str]:
     }
     no_conflict = resource_conditions.get("NoClusterDataConflict", {})
     return {
+        "preferred_cluster": drpc.get("spec", {}).get("preferredCluster", ""),
+        "failover_cluster": drpc.get("spec", {}).get("failoverCluster", ""),
         "phase": status.get("phase", ""),
         "progression": status.get("progression", ""),
         "protected": protected.get("status", ""),
@@ -1085,8 +1111,9 @@ def _run_force_full_sanity_dr_flow(
         _save_hammerdb_baseline_snapshot(phase="failover")
         failover_started_at = time.monotonic()
         failover_initiated_utc = datetime.now(timezone.utc)
-        drpc_page.initiate_failover_dialog()
+        drpc_page.click_failover_initiate()
         failover_initiated = True
+        drpc_page.wait_for_failover_dialog_closed()
 
         try:
             drpc_page.wait_for_failover_progress_state(drpc_name)
@@ -1167,8 +1194,9 @@ def _run_force_full_sanity_dr_flow(
         _save_hammerdb_baseline_snapshot(phase="relocate")
         relocate_started_at = time.monotonic()
         relocate_initiated_utc = datetime.now(timezone.utc)
-        drpc_page.initiate_relocate_dialog()
+        drpc_page.click_relocate_initiate()
         relocate_initiated = True
+        drpc_page.wait_for_relocate_dialog_closed()
 
         _relocate_best_effort_progress(drpc_page, drpc_name)
         _wait_for_relocate_secondary_cleared(
@@ -1393,7 +1421,7 @@ class TestUiSanity:
 
     def test_sanity_disaster_recovery_ui(self, page):
         """Sanity DR UI walkthrough after smoke: reach DR view and verify actions."""
-        precondition_scenario = "failover_primary_to_secondary"
+        precondition_scenario = None
         try:
             _require_ui_credentials()
             _require_hammerdb_oltp_recording()
@@ -1428,11 +1456,14 @@ class TestUiSanity:
 
             drpc_backend = _get_drpc_protected_condition()
             drpc_phase = (drpc_backend.get("phase") or "").strip()
-            if not _FORCE_FULL_SANITY:
-                if state["cluster"] == "ocp-secondary" and drpc_phase == "FailedOver":
-                    precondition_scenario = "relocate_secondary_to_primary"
-                elif state["cluster"] == "ocp-primary" and drpc_phase == "Relocated":
-                    precondition_scenario = None
+            if state["cluster"] == "ocp-primary" and drpc_phase == "Deployed":
+                precondition_scenario = "failover_primary_to_secondary"
+            elif (
+                not _FORCE_FULL_SANITY
+                and state["cluster"] == "ocp-secondary"
+                and drpc_phase == "FailedOver"
+            ):
+                precondition_scenario = "relocate_secondary_to_primary"
             # Fresh deploy: UI is Critical while ClusterDataProtected is Uploading.
             if (
                 state["cluster"] == "ocp-primary"
@@ -1460,8 +1491,9 @@ class TestUiSanity:
                     f"ocp-primary before starting; got cluster={state['cluster']!r} "
                     f"status={state['status']!r}"
                 )
-        except Exception as exc:
-            _report_startup_precondition_failure(precondition_scenario, exc)
+        except (Exception, pytest.fail.Exception) as exc:
+            scenario = precondition_scenario or _startup_precondition_scenario()
+            _report_startup_precondition_failure(scenario, exc)
             raise
 
         if _FORCE_FULL_SANITY:
@@ -1547,8 +1579,9 @@ class TestUiSanity:
                 _save_hammerdb_baseline_snapshot(phase="failover")
                 failover_started_at = time.monotonic()
                 failover_initiated_utc = datetime.now(timezone.utc)
-                drpc_page.initiate_failover_dialog()
+                drpc_page.click_failover_initiate()
                 failover_initiated = True
+                drpc_page.wait_for_failover_dialog_closed()
             elif post_failover:
                 is_already_completed = status_lower_initial in {
                     "failedover",
@@ -1658,8 +1691,9 @@ class TestUiSanity:
                 _save_hammerdb_baseline_snapshot(phase="relocate")
                 relocate_started_at = time.monotonic()
                 relocate_initiated_utc = datetime.now(timezone.utc)
-                drpc_page.initiate_relocate_dialog()
+                drpc_page.click_relocate_initiate()
                 relocate_was_initiated = True
+                drpc_page.wait_for_relocate_dialog_closed()
 
             if not _is_relocate_truly_done(drpc_page, "gitops-vm-protection"):
                 if relocate_was_initiated:
