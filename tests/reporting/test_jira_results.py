@@ -51,7 +51,7 @@ def test_build_summary_matches_spec_format():
     )
     assert (
         summary
-        == "Ramen DR | VIRTDR-392 | Failover primary to secondary | RHEL-9.8.0 | run-42"
+        == "Ramen DR | VIRTDR-392 | OCP unknown | ODF unknown | Failover primary to secondary | RHEL-9.8.0 | run-42"
     )
 
 
@@ -59,14 +59,20 @@ def test_build_summary_omits_compose_and_never_fabricates_a_value():
     """No stale sample value, no TEST-COMPOSE-*-style placeholder -- just a
     clear, unmistakable 'not-supplied' token."""
     summary = build_summary("VIRTDR-392", "Failover", None, "run-42")
-    assert summary == "Ramen DR | VIRTDR-392 | Failover | not-supplied | run-42"
+    assert (
+        summary
+        == "Ramen DR | VIRTDR-392 | OCP unknown | ODF unknown | Failover | not-supplied | run-42"
+    )
     assert "RHEL-9.8.0" not in summary
     assert "TEST-COMPOSE" not in summary
 
 
 def test_build_summary_falls_back_to_not_supplied_for_empty_string_compose():
     summary = build_summary("VIRTDR-392", "Failover", "", "run-42")
-    assert summary == "Ramen DR | VIRTDR-392 | Failover | not-supplied | run-42"
+    assert (
+        summary
+        == "Ramen DR | VIRTDR-392 | OCP unknown | ODF unknown | Failover | not-supplied | run-42"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -182,7 +188,7 @@ def test_adf_description_compose_not_shown_as_a_placeholder_value():
 
 def test_adf_description_omits_ocp_version_when_unknown():
     lines = _adf_lines(build_description_adf(_execution(ocp_version=None)))
-    assert not any(line.startswith("OCP Version:") for line in lines)
+    assert "OCP Version: unknown" in lines
 
 
 # --------------------------------------------------------------------------
@@ -197,7 +203,13 @@ def test_build_test_result_fields_includes_all_mandatory_fields():
     assert fields["project"] == {"key": "VIRTDR"}
     assert fields["issuetype"] == {"id": "10272"}
     assert fields["parent"] == {"key": "VIRTDR-392"}
-    assert fields["labels"] == ["ramen-dr", "automation"]
+    assert fields["labels"] == [
+        "ramen-dr",
+        "automation",
+        "backend-odf",
+        "ocp-4.22.19",
+        "odf-unknown",
+    ]
     assert fields["summary"].startswith("Ramen DR | VIRTDR-392 |")
     assert fields["description"]["type"] == "doc"
     assert fields["customfield_11500"] == "RHEL-9.8.0"
@@ -230,7 +242,13 @@ def test_build_test_result_fields_labels_is_a_fresh_list_each_call():
     fields_a = build_test_result_fields(_execution(), config=config)
     fields_a["labels"].append("mutated")
     fields_b = build_test_result_fields(_execution(), config=config)
-    assert fields_b["labels"] == ["ramen-dr", "automation"]
+    assert fields_b["labels"] == [
+        "ramen-dr",
+        "automation",
+        "backend-odf",
+        "ocp-4.22.19",
+        "odf-unknown",
+    ]
 
 
 def test_build_test_result_fields_respects_custom_config_ids():
@@ -266,6 +284,9 @@ class FakeReportingClient:
         self.calls.append("create_issue")
         self.created_fields = fields
         return self._created_key
+
+    def add_label(self, case_key, label):
+        self.calls.append("add_label")
 
     def transition_issue(self, issue_key, transition_id):
         self.calls.append("transition_issue")
@@ -358,7 +379,7 @@ def test_report_test_result_full_write_flow_creates_then_transitions():
     assert result.issue_key == "RHELTEST-9001"
     assert result.transition_id_used == "3"
     assert client.transitioned == ("RHELTEST-9001", "3")
-    assert client.calls == ["create_issue", "transition_issue"]  # create first
+    assert client.calls == ["create_issue", "transition_issue", "add_label"]
 
 
 @pytest.mark.parametrize(

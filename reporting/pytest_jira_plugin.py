@@ -131,6 +131,8 @@ def pytest_collection_modifyitems(
     Only builds the client/config once per session (cached on
     ``config.stash``); every other hook in this module reuses that cache.
     """
+    if getattr(getattr(config, "option", None), "collectonly", False):
+        return
     needs_jira = any(_aggregate_marker_for(item) is not None for item in items)
     if not needs_jira:
         return
@@ -312,3 +314,25 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             test_function=state.module_path,
             raise_on_error=False,
         )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtestloop(session: pytest.Session) -> None:
+    """Capture before any fixture or test can initiate DR, never on collection only."""
+    if session.config.option.collectonly:
+        return
+    needs_snapshot = any(
+        item.nodeid.startswith("tests/ui/") or _aggregate_marker_for(item) is not None
+        for item in session.items
+    )
+    if needs_snapshot and reporting_config_from_env().report_results:
+        from reporting.versions import get_session_versions
+
+        get_session_versions()
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """A new pytest session must never reuse a prior session's cluster snapshot."""
+    from reporting.versions import get_session_versions
+
+    get_session_versions.cache_clear()

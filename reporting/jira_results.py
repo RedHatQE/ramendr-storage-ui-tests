@@ -35,11 +35,12 @@ from reporting.jira_client import JiraClient, config_from_env
 from reporting.jira_config import JiraReportingConfig
 from reporting.jira_models import TestOutcome, TestResultExecution
 from reporting.jira_test_cases import resolve_test_case_key
+from reporting.versions import VersionSnapshot, get_session_versions, label_version
 
 logger = logging.getLogger(__name__)
 
 #: Fixed labels every Ramen DR automation Test Result must carry.
-RAMEN_DR_LABELS: list[str] = ["ramen-dr", "automation"]
+RAMEN_DR_LABELS: list[str] = ["ramen-dr"]
 
 #: Keep any sanitized failure text short -- never put a full stack trace in Jira.
 MAX_FAILURE_SUMMARY_LENGTH = 500
@@ -66,7 +67,9 @@ class JiraCredentialsUnavailableError(RuntimeError):
     """
 
 
-def build_jira_client(config: JiraReportingConfig) -> JiraClient | None:
+def build_jira_client(
+    config: JiraReportingConfig, *, capture_versions: bool = True
+) -> JiraClient | None:
     """Build the :class:`JiraClient` this run needs, or ``None`` if no real
     write will happen.
 
@@ -77,7 +80,11 @@ def build_jira_client(config: JiraReportingConfig) -> JiraClient | None:
     raises :class:`JiraCredentialsUnavailableError` with a clear,
     actionable message -- a fail-fast check, never a silent skip.
     """
-    if not config.report_results or config.dry_run:
+    if not config.report_results:
+        return None
+    if capture_versions:
+        get_session_versions()
+    if config.dry_run:
         return None
     try:
         jira_config = config_from_env()
@@ -98,9 +105,14 @@ def build_jira_client(config: JiraReportingConfig) -> JiraClient | None:
 
 
 def build_summary(
-    test_case_key: str, scenario: str, compose_version: str | None, run_id: str
+    test_case_key: str,
+    scenario: str,
+    compose_version: str | None,
+    run_id: str,
+    ocp_version: str | None = None,
+    odf_version: str | None = None,
 ) -> str:
-    """Build the Jira summary: ``Ramen DR | <TEST_CASE_KEY> | <scenario> | <compose> | <run-id>``.
+    """Build a version-bearing Jira summary, capped at 255 characters.
 
     When ``compose_version`` is ``None``/empty, uses the literal
     ``"not-supplied"`` token -- never a stale sample value or a
@@ -108,7 +120,8 @@ def build_summary(
     build identifier in a real Jira issue.
     """
     compose = compose_version or _COMPOSE_NOT_SUPPLIED_SUMMARY
-    return f"Ramen DR | {test_case_key} | {scenario} | {compose} | {run_id}"
+    prefix = f"Ramen DR | {test_case_key} | OCP {ocp_version or _UNKNOWN} | ODF {odf_version or _UNKNOWN}"
+    return f"{prefix} | {scenario} | {compose} | {run_id}"[:255]
 
 
 def _sanitize_failure_summary(text: str) -> str:
@@ -139,9 +152,26 @@ def build_description_adf(execution: TestResultExecution) -> dict[str, Any]:
     ]
     if execution.duration_seconds is not None:
         lines.append(f"Duration: {execution.duration_seconds:.1f}s")
-    if execution.ocp_version:
-        lines.append(f"OCP Version: {execution.ocp_version}")
+    lines.append(f"OCP Version: {execution.ocp_version or _UNKNOWN}")
+    lines.append(f"ODF Version: {execution.odf_version or _UNKNOWN}")
+    snapshot = execution.versions or VersionSnapshot()
+    lines.append(f"Workload cluster at session start: {snapshot.workload_cluster}")
+    for role in ("hub", "primary", "secondary"):
+        cluster = getattr(snapshot, role)
+        lines.append(f"{role}: OCP {cluster.ocp} | ODF {cluster.odf}")
+    if snapshot.ocp_override or snapshot.odf_override:
+        lines.append(
+            f"Overrides: OCP {snapshot.ocp_override or 'unset'} | ODF {snapshot.odf_override or 'unset'}"
+        )
+    if snapshot.expected_ocp:
+        lines.append(f"Expected OCP Version: {snapshot.expected_ocp}")
+    if snapshot.mismatch:
+        lines.append("Version mismatch detected")
     lines.append(f"Outcome: {execution.outcome.value}")
+    if execution.bug:
+        lines.append(f"Bug: {execution.bug}")
+    if execution.note:
+        lines.append(f"Note: {_sanitize_failure_summary(execution.note)}")
     if execution.outcome != TestOutcome.PASS and execution.failure_summary:
         lines.append(f"Failure: {_sanitize_failure_summary(execution.failure_summary)}")
 
@@ -187,12 +217,25 @@ def build_test_result_fields(
         "project": {"key": config.project_key},
         "issuetype": {"id": config.test_result_issue_type_id},
         "parent": {"key": execution.test_case_key},
-        "labels": list(RAMEN_DR_LABELS),
+        "labels": [
+            *RAMEN_DR_LABELS,
+            execution.execution_method,
+            f"backend-{execution.backend}",
+            f"ocp-{label_version(execution.ocp_version)}",
+            f"odf-{label_version(execution.odf_version)}",
+            *(
+                ["version-mismatch"]
+                if execution.versions and execution.versions.mismatch
+                else []
+            ),
+        ],
         "summary": build_summary(
             execution.test_case_key,
             execution.scenario,
             execution.compose_version,
             execution.run_id,
+            execution.ocp_version,
+            execution.odf_version,
         ),
         "description": build_description_adf(execution),
     }
@@ -217,6 +260,17 @@ class ReportResult:
     issue_key: str | None = None
     transition_id_used: str | None = None
     skipped_reason: str | None = None
+    execution_label_added: bool = False
+
+
+def execution_marker(execution: TestResultExecution) -> str | None:
+    version = label_version(execution.ocp_version)
+    if (
+        execution.outcome in (TestOutcome.PASS, TestOutcome.FAIL)
+        and version != _UNKNOWN
+    ):
+        return f"tp-executed-ocp-{version}"
+    return None
 
 
 def report_test_result(
@@ -247,7 +301,14 @@ def report_test_result(
             fields=fields,
             skipped_reason="reporting disabled (JIRA_REPORT_RESULTS=false)",
         )
+    marker = execution_marker(execution)
     if config.dry_run:
+        if marker:
+            logger.info(
+                "Jira dry-run: after successful create and transition, update %s: %s",
+                execution.test_case_key,
+                {"update": {"labels": [{"add": marker}]}},
+            )
         return ReportResult(
             dry_run=True,
             fields=fields,
@@ -272,11 +333,24 @@ def report_test_result(
             f"issue {issue_key} was created but transition_issue failed: {exc}"
         ) from exc
 
+    execution_label_added = False
+    if marker:
+        try:
+            client.add_label(execution.test_case_key, marker)
+            execution_label_added = True
+        except Exception:
+            logger.warning(
+                "Jira execution marker update failed: case=%s label=%s; no retry",
+                execution.test_case_key,
+                marker,
+            )
+
     return ReportResult(
         dry_run=False,
         fields=fields,
         issue_key=issue_key,
         transition_id_used=transition_id,
+        execution_label_added=execution_label_added,
     )
 
 
@@ -351,13 +425,18 @@ def report_scenario_outcome(
     """
     try:
         test_case_key = resolve_test_case_key(scenario_key)
+        snapshot = get_session_versions() if config.report_results else None
         execution = TestResultExecution(
             test_case_key=test_case_key,
             scenario=scenario,
             outcome=outcome,
             run_id=run_id,
             compose_version=config.compose_version,
-            ocp_version=config.ocp_version,
+            ocp_version=config.ocp_version
+            or (snapshot.selected.ocp if snapshot else _UNKNOWN),
+            odf_version=config.odf_version
+            or (snapshot.selected.odf if snapshot else _UNKNOWN),
+            versions=snapshot,
             duration_seconds=duration_seconds,
             failure_summary=failure_summary,
             test_function=test_function,
@@ -483,6 +562,27 @@ class JiraScenarioReporter:
             self.scenario_key,
             self.scenario,
             TestOutcome.FAIL,
+            run_id=self.run_id,
+            client=self.client,
+            config=self.config,
+            failure_summary=f"{type(exc).__name__}: {exc}",
+            duration_seconds=self._duration(),
+            test_function=self.test_function,
+            raise_on_error=False,
+        )
+        return self.last_result
+
+    def close_precondition_failure(self, exc: BaseException) -> ReportResult | None:
+        """Optionally report BLOCKED before DR starts, without masking the failure."""
+        if self._closed:
+            return None
+        self._closed = True
+        if not self.config.report_blocked:
+            return None
+        self.last_result = report_scenario_outcome(
+            self.scenario_key,
+            self.scenario,
+            TestOutcome.BLOCKED,
             run_id=self.run_id,
             client=self.client,
             config=self.config,

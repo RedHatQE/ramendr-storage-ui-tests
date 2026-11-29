@@ -1,12 +1,11 @@
-"""Minimal Jira Cloud REST API v3 client: create + transition issues.
+"""Minimal Jira Cloud REST API v3 client: create, transition and add labels.
 
 Deliberately thin: we already know (from a one-time, now-removed discovery
 pass against the production `VIRTDR` project) the project key, the "Test
 Result" issue type id, and the PASS/FAIL/BLOCKED transition ids -- see
 ``reporting/jira_config.py``'s defaults and ``reporting/jira_test_cases.py``'s
-static scenario -> Jira Test Case key map. This client has exactly the two
-write operations that static knowledge lets us call with confidence:
-``create_issue`` and ``transition_issue``. It does not re-fetch/re-validate
+static scenario -> Jira Test Case key map. The client supports three write operations using this static knowledge:
+``create_issue``, ``transition_issue`` and additive ``add_label``. It does not re-fetch/re-validate
 anything from Jira before or after -- see ``docs/jira-test-result-reporting.md``.
 
 Writes are **never** retried automatically: Jira issue creation and
@@ -119,8 +118,8 @@ def config_from_env(env: Mapping[str, str] | None = None) -> JiraConfig:
 
 
 class JiraClient:
-    """Jira Cloud REST API v3 client: ``create_issue`` + ``transition_issue``
-    only. Neither is ever retried automatically (see module docstring)."""
+    """Jira Cloud REST API v3 client: create, transition, and label add.
+    No write is ever retried automatically (see module docstring)."""
 
     def __init__(
         self, config: JiraConfig, session: requests.Session | None = None
@@ -156,6 +155,23 @@ class JiraClient:
             f"issue/{issue_key}/transitions",
             json_body={"transition": {"id": str(transition_id)}},
         )
+
+    def add_label(self, issue_key: str, label: str) -> None:
+        """Add one label without replacing existing labels. One attempt only."""
+        path = f"issue/{issue_key}"
+        url = f"{self._config.base_url.rstrip('/')}/{_API_PREFIX}/{path}"
+        try:
+            response = self._session.put(
+                url,
+                json={"update": {"labels": [{"add": label}]}},
+                timeout=self._config.timeout,
+            )
+        except requests.RequestException as exc:
+            raise JiraAmbiguousWriteError(
+                f"PUT {path} failed before a response; do not retry"
+            ) from exc
+        if not response.ok:
+            raise JiraWriteError(f"PUT {path} failed: HTTP {response.status_code}")
 
     def _post(self, path: str, *, json_body: dict[str, Any]) -> Any:
         """Issue a single POST against the Jira REST API v3. NEVER retried.

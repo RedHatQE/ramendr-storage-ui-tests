@@ -131,3 +131,37 @@ def test_transition_id_for_reflects_custom_overrides():
     assert config.transition_id_for(TestOutcome.PASS) == "31"
     assert config.transition_id_for(TestOutcome.FAIL) == "41"
     assert config.transition_id_for(TestOutcome.BLOCKED) == "51"
+
+
+def test_blocked_reporting_defaults_false_and_parses_boolean():
+    assert reporting_config_from_env({}).report_blocked is False
+    assert (
+        reporting_config_from_env({"JIRA_REPORT_BLOCKED": "true"}).report_blocked
+        is True
+    )
+    assert (
+        reporting_config_from_env({"JIRA_REPORT_BLOCKED": "false"}).report_blocked
+        is False
+    )
+    with pytest.raises(ValueError, match="JIRA_REPORT_BLOCKED"):
+        reporting_config_from_env({"JIRA_REPORT_BLOCKED": "typo"})
+
+
+def test_env_example_blocked_setting_can_be_uncommented(tmp_path):
+    import os
+    from pathlib import Path
+    from unittest.mock import patch
+    from config.env_file import load_env_file
+
+    example = Path(__file__).resolve().parents[2] / ".env.example"
+    setting = next(
+        line
+        for line in example.read_text().splitlines()
+        if line.startswith("# JIRA_REPORT_BLOCKED=")
+    )
+    assert setting == "# JIRA_REPORT_BLOCKED=false"
+    env_file = tmp_path / ".env"
+    env_file.write_text(setting.removeprefix("# ") + "\n")
+    with patch.dict(os.environ, {}, clear=True):
+        load_env_file(env_file)
+        assert reporting_config_from_env().report_blocked is False

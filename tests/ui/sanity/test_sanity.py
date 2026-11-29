@@ -123,13 +123,9 @@ def _jira_reporting_setup() -> tuple[JiraClient | None, JiraReportingConfig, str
     """Build the (client, config, run_id) shared by both DR scenarios reported
     from one ``test_sanity_disaster_recovery_ui`` invocation.
 
-    ``JIRA_REPORT_RESULTS`` defaults to ``true`` (see
-    ``reporting/jira_config.py``): an ordinary run of this test reports
-    automatically, with Jira credentials supplied by the environment/CI
-    secret store. ``JIRA_REPORT_RESULTS=false`` remains available as an
-    explicit, deliberate opt-out for local development without Jira
-    credentials (see ``build_jira_client()`` -- it fails fast and clearly,
-    never silently, if reporting is enabled but credentials are missing).
+    Reporting is opt-in (``JIRA_REPORT_RESULTS=false`` by default), and
+    dry-run is the default when enabled. Session versions are captured by
+    ``build_jira_client`` before either DR scenario starts.
     ``run_id`` is resolved once per pytest *process* via
     ``get_session_run_id()`` (not just once per invocation) so that failover,
     relocate, and any marker-based smoke Test Results reported in the same
@@ -139,6 +135,39 @@ def _jira_reporting_setup() -> tuple[JiraClient | None, JiraReportingConfig, str
     config = reporting_config_from_env()
     client = build_jira_client(config)
     return client, config, get_session_run_id(config)
+
+
+def _report_startup_precondition_failure(
+    scenario_key: str | None, exc: Exception
+) -> None:
+    """Attribute startup failures to the next planned scenario, when enabled."""
+    if scenario_key is None:
+        return
+    try:
+        config = reporting_config_from_env()
+        if not (config.report_results and config.report_blocked):
+            return
+        client = build_jira_client(config)
+        scenario = (
+            "Failover primary to secondary"
+            if scenario_key == "failover_primary_to_secondary"
+            else "Relocate secondary to primary"
+        )
+        jira_test_case_result(
+            scenario_key,
+            scenario=scenario,
+            run_id=get_session_run_id(config),
+            client=client,
+            config=config,
+            test_function=_JIRA_TEST_FUNCTION,
+        ).start().close_precondition_failure(exc)
+    except Exception:
+        # Never replace the original sanity exception with a reporting failure.
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Unable to report startup BLOCKED for %s", scenario_key
+        )
 
 
 def _repo_root() -> Path:
@@ -1024,22 +1053,10 @@ def _run_force_full_sanity_dr_flow(
     validation too): a boundary is only ever closed with **FAIL** if this
     invocation actually reached ``initiate_failover_dialog()`` /
     ``initiate_relocate_dialog()`` -- a precondition/dialog-validation
-    failure *before* that point re-raises normally but never fabricates a
-    Jira Test Result for a DR action that was never actually attempted (see
-    docs/jira-test-result-reporting.md, "Setup/precondition failures").
+    failure before that point re-raises and optionally reports BLOCKED
+    when JIRA_REPORT_BLOCKED is enabled. It can never report FAIL.
     """
     jira_client, jira_config, run_id = _jira_reporting_setup()
-
-    drpc_page.assert_drpc(
-        drpc_name,
-        expected_policy="2m-vm",
-        expected_cluster="ocp-primary",
-    )
-    drpc_page.assert_drpc_actions_menu(drpc_name)
-
-    drpc_page.open_failover_dialog(drpc_name)
-    drpc_page.assert_failover_dialog_contents()
-    drpc_page.cancel_failover_dialog()
 
     # --- VIRTDR-392 (failover_primary_to_secondary) Jira boundary starts.
     failover_reporter = jira_test_case_result(
@@ -1052,6 +1069,17 @@ def _run_force_full_sanity_dr_flow(
     ).start()
     failover_initiated = False
     try:
+        drpc_page.assert_drpc(
+            drpc_name,
+            expected_policy="2m-vm",
+            expected_cluster="ocp-primary",
+        )
+        drpc_page.assert_drpc_actions_menu(drpc_name)
+
+        drpc_page.open_failover_dialog(drpc_name)
+        drpc_page.assert_failover_dialog_contents()
+        drpc_page.cancel_failover_dialog()
+
         drpc_page.open_failover_dialog(drpc_name)
         drpc_page.assert_failover_dialog_contents()
         _save_hammerdb_baseline_snapshot(phase="failover")
@@ -1105,6 +1133,8 @@ def _run_force_full_sanity_dr_flow(
         # failure that preceded initiate_failover_dialog().
         if failover_initiated:
             failover_reporter.close_failure(exc)
+        else:
+            failover_reporter.close_precondition_failure(exc)
         raise
     else:
         failover_reporter.close_success()
@@ -1172,6 +1202,8 @@ def _run_force_full_sanity_dr_flow(
         # failure that preceded initiate_relocate_dialog().
         if relocate_initiated:
             relocate_reporter.close_failure(exc)
+        else:
+            relocate_reporter.close_precondition_failure(exc)
         raise
     else:
         relocate_reporter.close_success()
@@ -1361,66 +1393,78 @@ class TestUiSanity:
 
     def test_sanity_disaster_recovery_ui(self, page):
         """Sanity DR UI walkthrough after smoke: reach DR view and verify actions."""
-        _require_ui_credentials()
-        _require_hammerdb_oltp_recording()
+        precondition_scenario = "failover_primary_to_secondary"
+        try:
+            _require_ui_credentials()
+            _require_hammerdb_oltp_recording()
 
-        login_page = LoginPage(page)
-        login_page.open(BASE_URL)
-        login_page.assert_page_loaded()
-        login_page.login(HUB_USERNAME, HUB_PASSWORD)
+            login_page = LoginPage(page)
+            login_page.open(BASE_URL)
+            login_page.assert_page_loaded()
+            login_page.login(HUB_USERNAME, HUB_PASSWORD)
 
-        dashboard = DashboardPage(page)
-        dashboard.assert_page_loaded()
-        dashboard.dismiss_welcome_if_present()
+            dashboard = DashboardPage(page)
+            dashboard.assert_page_loaded()
+            dashboard.dismiss_welcome_if_present()
 
-        drpc_page = DRPCPage(page)
-        drpc_page.navigate(BASE_URL)
-        drpc_page.assert_in_disaster_recovery_view()
+            drpc_page = DRPCPage(page)
+            drpc_page.navigate(BASE_URL)
+            drpc_page.assert_in_disaster_recovery_view()
 
-        # --- Policies tab ---
-        drpc_page.navigate_policies_tab()
-        drpc_page.assert_drpolicy(
-            "2m-vm",
-            expected_status="Validated",
-            expected_applications="1 Application",
-        )
-
-        # --- Protected applications tab ---
-        drpc_page.navigate_protected_applications_tab()
-        state = drpc_page.get_drpc_state("gitops-vm-protection")
-        assert state["policy"] == "2m-vm", (
-            f"DRPC 'gitops-vm-protection' policy mismatch: {state['policy']!r}"
-        )
-
-        drpc_backend = _get_drpc_protected_condition()
-        drpc_phase = (drpc_backend.get("phase") or "").strip()
-        # Fresh deploy: UI is Critical while ClusterDataProtected is Uploading.
-        if (
-            state["cluster"] == "ocp-primary"
-            and drpc_phase in {"", "Deployed"}
-            and state["status"].strip().lower() != "healthy"
-        ):
-            print(
-                "DR status is not Healthy yet; waiting for cluster-data protection "
-                f"(status={state['status']!r} protected={drpc_backend.get('protected')!r} "
-                f"reason={drpc_backend.get('protected_reason')!r})."
+            # --- Policies tab ---
+            drpc_page.navigate_policies_tab()
+            drpc_page.assert_drpolicy(
+                "2m-vm",
+                expected_status="Validated",
+                expected_applications="1 Application",
             )
-            _wait_for_drpc_healthy_with_recovery(
-                drpc_page,
-                "gitops-vm-protection",
-                expected_cluster="ocp-primary",
-                timeout_ms=_DRPC_HEALTHY_TIMEOUT_MS,
-            )
+
+            # --- Protected applications tab ---
+            drpc_page.navigate_protected_applications_tab()
             state = drpc_page.get_drpc_state("gitops-vm-protection")
+            assert state["policy"] == "2m-vm", (
+                f"DRPC 'gitops-vm-protection' policy mismatch: {state['policy']!r}"
+            )
+
             drpc_backend = _get_drpc_protected_condition()
             drpc_phase = (drpc_backend.get("phase") or "").strip()
+            if not _FORCE_FULL_SANITY:
+                if state["cluster"] == "ocp-secondary" and drpc_phase == "FailedOver":
+                    precondition_scenario = "relocate_secondary_to_primary"
+                elif state["cluster"] == "ocp-primary" and drpc_phase == "Relocated":
+                    precondition_scenario = None
+            # Fresh deploy: UI is Critical while ClusterDataProtected is Uploading.
+            if (
+                state["cluster"] == "ocp-primary"
+                and drpc_phase in {"", "Deployed"}
+                and state["status"].strip().lower() != "healthy"
+            ):
+                print(
+                    "DR status is not Healthy yet; waiting for cluster-data protection "
+                    f"(status={state['status']!r} protected={drpc_backend.get('protected')!r} "
+                    f"reason={drpc_backend.get('protected_reason')!r})."
+                )
+                _wait_for_drpc_healthy_with_recovery(
+                    drpc_page,
+                    "gitops-vm-protection",
+                    expected_cluster="ocp-primary",
+                    timeout_ms=_DRPC_HEALTHY_TIMEOUT_MS,
+                )
+                state = drpc_page.get_drpc_state("gitops-vm-protection")
+                drpc_backend = _get_drpc_protected_condition()
+                drpc_phase = (drpc_backend.get("phase") or "").strip()
+
+            if _FORCE_FULL_SANITY:
+                assert state["cluster"] == "ocp-primary", (
+                    "RAMENDR_SANITY_FORCE_FULL requires gitops-vm-protection on "
+                    f"ocp-primary before starting; got cluster={state['cluster']!r} "
+                    f"status={state['status']!r}"
+                )
+        except Exception as exc:
+            _report_startup_precondition_failure(precondition_scenario, exc)
+            raise
 
         if _FORCE_FULL_SANITY:
-            assert state["cluster"] == "ocp-primary", (
-                "RAMENDR_SANITY_FORCE_FULL requires gitops-vm-protection on "
-                f"ocp-primary before starting; got cluster={state['cluster']!r} "
-                f"status={state['status']!r}"
-            )
             _run_force_full_sanity_dr_flow(drpc_page)
             return
 
@@ -1444,12 +1488,9 @@ class TestUiSanity:
         relocate_was_initiated = False
 
         # Independent Jira Test Result boundaries for this invocation. Each
-        # starts out None and is only ever created when THIS invocation
-        # actually initiates the corresponding DR action below -- resuming
-        # into an already-completed phase (post_failover / post_relocate)
-        # deliberately leaves the corresponding reporter None, so no Jira
-        # Test Result is fabricated for work this invocation didn't do (see
-        # docs/jira-test-result-reporting.md, "Resume behavior").
+        # starts out None and opens before its scenario's preconditions.
+        # Initiated actions report PASS/FAIL; failed preconditions optionally
+        # report BLOCKED. Completed phases skipped on resume are not reported.
         jira_client, jira_config, run_id = _jira_reporting_setup()
         failover_reporter = None
         relocate_reporter = None
@@ -1462,8 +1503,31 @@ class TestUiSanity:
         # even starts) is never retroactively marked FAIL by a later,
         # independent relocate failure.
         try:
+            if post_failover:
+                # Resume validation is a precondition for the upcoming relocate.
+                relocate_reporter = jira_test_case_result(
+                    "relocate_secondary_to_primary",
+                    scenario="Relocate secondary to primary",
+                    run_id=run_id,
+                    client=jira_client,
+                    config=jira_config,
+                    test_function=_JIRA_TEST_FUNCTION,
+                ).start()
             # Fresh flow: healthy on primary, then trigger failover.
             if ready_for_failover:
+                # This invocation is genuinely driving failover -- open its
+                # independent Jira boundary now (dialog validation onward).
+                # See docs/jira-test-result-reporting.md for why post_failover
+                # resume never reaches this branch and so never opens one.
+                failover_reporter = jira_test_case_result(
+                    "failover_primary_to_secondary",
+                    scenario="Failover primary to secondary",
+                    run_id=run_id,
+                    client=jira_client,
+                    config=jira_config,
+                    test_function=_JIRA_TEST_FUNCTION,
+                ).start()
+
                 drpc_page.assert_drpc(
                     "gitops-vm-protection",
                     expected_policy="2m-vm",
@@ -1479,19 +1543,6 @@ class TestUiSanity:
                 # --- Failover popup (initiate path) ---
                 drpc_page.open_failover_dialog("gitops-vm-protection")
                 drpc_page.assert_failover_dialog_contents()
-
-                # This invocation is genuinely driving failover -- open its
-                # independent Jira boundary now (dialog validation onward).
-                # See docs/jira-test-result-reporting.md for why post_failover
-                # resume never reaches this branch and so never opens one.
-                failover_reporter = jira_test_case_result(
-                    "failover_primary_to_secondary",
-                    scenario="Failover primary to secondary",
-                    run_id=run_id,
-                    client=jira_client,
-                    config=jira_config,
-                    test_function=_JIRA_TEST_FUNCTION,
-                ).start()
 
                 _save_hammerdb_baseline_snapshot(phase="failover")
                 failover_started_at = time.monotonic()
@@ -1578,6 +1629,18 @@ class TestUiSanity:
                     failover_reporter.close_success()
                     failover_reporter = None
 
+                # Fresh runs open relocate after committing failover PASS;
+                # resumed runs already opened it before resume validation.
+                if relocate_reporter is None:
+                    relocate_reporter = jira_test_case_result(
+                        "relocate_secondary_to_primary",
+                        scenario="Relocate secondary to primary",
+                        run_id=run_id,
+                        client=jira_client,
+                        config=jira_config,
+                        test_function=_JIRA_TEST_FUNCTION,
+                    ).start()
+
                 state_before_relocate = drpc_page.get_drpc_state("gitops-vm-protection")
                 assert state_before_relocate["cluster"] == "ocp-secondary", (
                     "Expected DRPC to be on ocp-secondary before relocate, got "
@@ -1588,18 +1651,6 @@ class TestUiSanity:
                     "before triggering relocate to avoid Ceph split-brain. Got "
                     f"{state_before_relocate['status']!r}"
                 )
-
-                # VIRTDR-389 boundary starts here: reaching this point
-                # inside run_failover_phase always leads to a real relocate
-                # initiation just below, so it's always opened here.
-                relocate_reporter = jira_test_case_result(
-                    "relocate_secondary_to_primary",
-                    scenario="Relocate secondary to primary",
-                    run_id=run_id,
-                    client=jira_client,
-                    config=jira_config,
-                    test_function=_JIRA_TEST_FUNCTION,
-                ).start()
 
                 # --- Relocate from secondary back to primary ---
                 drpc_page.open_relocate_dialog("gitops-vm-protection")
@@ -1651,25 +1702,17 @@ class TestUiSanity:
                 relocate_reporter.close_success()
                 relocate_reporter = None
         except BaseException as exc:
-            # Safety net: report FAIL for whichever scenario boundary is
-            # still open (i.e. hasn't already been closed with a PASS
-            # above) AND was actually initiated by this invocation, then
-            # always re-raise the original exception unmodified -- Jira
-            # reporting never swallows or replaces a real test failure. A
-            # boundary already closed successfully (e.g. failover PASS,
-            # committed before relocate even started) is never
-            # retroactively marked FAIL by an independent, later relocate
-            # failure. A reporter can be non-None here even though its DR
-            # action never actually started -- e.g. the HammerDB baseline
-            # snapshot or the initiate click itself raised before the
-            # corresponding *_initiated flag was set. Gating on that flag
-            # ensures close_failure() (which creates/transitions a real
-            # Jira Test Result) only ever fires for actions this
-            # invocation actually initiated, never for a setup failure
-            # that preceded initiation. See docs/jira-test-result-reporting.md,
-            # "Resume behavior".
-            if failover_reporter is not None and failover_initiated:
-                failover_reporter.close_failure(exc)
-            if relocate_reporter is not None and relocate_was_initiated:
-                relocate_reporter.close_failure(exc)
+            # Report an initiated action as FAIL, or optionally report its
+            # precondition failure as BLOCKED. Closed reporters cannot report
+            # twice; always preserve the original exception.
+            if failover_reporter is not None:
+                if failover_initiated:
+                    failover_reporter.close_failure(exc)
+                else:
+                    failover_reporter.close_precondition_failure(exc)
+            if relocate_reporter is not None:
+                if relocate_was_initiated:
+                    relocate_reporter.close_failure(exc)
+                else:
+                    relocate_reporter.close_precondition_failure(exc)
             raise

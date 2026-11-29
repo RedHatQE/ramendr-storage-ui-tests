@@ -17,6 +17,8 @@ alias also avoids collecting its UI test class here.
 
 from __future__ import annotations
 
+import pytest
+
 import reporting.jira_results as jira_results
 from reporting.jira_client import JiraWriteError
 from tests.ui.sanity import test_sanity as sanity
@@ -775,3 +777,189 @@ def test_force_full_failure_before_relocate_initiation_reports_no_jira_result(
 
     assert client.outcome_for_parent("VIRTDR-392") == "3"  # PASS, unaffected
     assert client.outcome_for_parent("VIRTDR-389") is None  # never initiated
+
+
+# BLOCKED is opt-in; it must never turn an uninitiated action into FAIL.
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+@pytest.mark.parametrize("phase", ["failover", "relocate"])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_precondition_outcome_and_no_duplicates(
+    monkeypatch, force_full, phase, blocked
+):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED=str(blocked).lower())
+    monkeypatch.setattr(
+        sanity,
+        "_save_hammerdb_baseline_snapshot",
+        _make_save_hammerdb_baseline_snapshot(raise_for_phase=phase),
+    )
+    with pytest.raises(AssertionError, match="baseline snapshot"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    parent = "VIRTDR-392" if phase == "failover" else "VIRTDR-389"
+    assert client.outcome_for_parent(parent) == ("5" if blocked else None)
+    assert sum(
+        fields["parent"]["key"] == parent for _, fields in client.created
+    ) == int(blocked)
+    if phase == "relocate":
+        assert client.outcome_for_parent("VIRTDR-392") == "3"
+    else:
+        assert client.outcome_for_parent("VIRTDR-389") is None
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+@pytest.mark.parametrize("phase", ["failover", "relocate"])
+@pytest.mark.parametrize("failure_method", ["dialog", "initiate"])
+def test_pre_dialog_and_initiate_failures_are_blocked(
+    monkeypatch, force_full, phase, failure_method
+):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+    method = (
+        f"assert_{phase}_dialog_contents"
+        if failure_method == "dialog"
+        else f"initiate_{phase}_dialog"
+    )
+
+    def fail(self, *a, **kw):
+        raise AssertionError("pre-action failure")
+
+    monkeypatch.setattr(_FakeDRPCPage, method, fail)
+    with pytest.raises(AssertionError, match="pre-action"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    parent = "VIRTDR-392" if phase == "failover" else "VIRTDR-389"
+    assert client.outcome_for_parent(parent) == "5"
+    assert sum(fields["parent"]["key"] == parent for _, fields in client.created) == 1
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+def test_initiated_action_stays_fail_when_blocked_enabled(monkeypatch, force_full):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+    with pytest.raises(AssertionError, match="failover"):
+        _run_sanity_test(
+            monkeypatch,
+            run_dr_data_validation=_make_run_dr_data_validation(
+                raise_for_phase="failover"
+            ),
+        )
+    assert client.outcome_for_parent("VIRTDR-392") == "4"
+    assert len(client.created) == 1
+
+
+def test_resumed_run_attributes_precondition_to_relocate(monkeypatch):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_SECONDARY_POST_FAILOVER,
+        backend_phase="FailedOver",
+        client=client,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+    monkeypatch.setattr(
+        sanity,
+        "_save_hammerdb_baseline_snapshot",
+        _make_save_hammerdb_baseline_snapshot(raise_for_phase="relocate"),
+    )
+    with pytest.raises(AssertionError, match="baseline"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    assert client.outcome_for_parent("VIRTDR-392") is None
+    assert client.outcome_for_parent("VIRTDR-389") == "5"
+    assert len(client.created) == 1
+
+
+def test_startup_precondition_failure_is_blocked_and_keeps_original_exception(
+    monkeypatch,
+):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+
+    def fail():
+        raise AssertionError("missing OLTP baseline")
+
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", fail)
+    with pytest.raises(AssertionError, match="missing OLTP baseline"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    assert client.outcome_for_parent("VIRTDR-392") == "5"
+    assert len(client.created) == 1
+
+
+def test_blocked_reporting_failure_keeps_original_precondition_exception(monkeypatch):
+    client = FakeSanityJiraClient()
+    client.fail_create_for.add("VIRTDR-392")
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true", JIRA_REPORT_STRICT="true")
+    monkeypatch.setattr(
+        sanity,
+        "_save_hammerdb_baseline_snapshot",
+        _make_save_hammerdb_baseline_snapshot(raise_for_phase="failover"),
+    )
+    with pytest.raises(AssertionError, match="baseline"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    assert client.calls.count(("create_issue", "VIRTDR-392")) == 1
+
+
+def test_resumed_failover_validation_is_relocate_precondition(monkeypatch):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_SECONDARY_POST_FAILOVER,
+        backend_phase="FailedOver",
+        client=client,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+
+    def fail(self, *a, **kw):
+        raise AssertionError("resume not settled")
+
+    monkeypatch.setattr(_FakeDRPCPage, "wait_for_failover_complete_state", fail)
+    with pytest.raises(AssertionError, match="resume not settled"):
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+    assert client.outcome_for_parent("VIRTDR-392") is None
+    assert client.outcome_for_parent("VIRTDR-389") == "5"
+    assert len(client.created) == 1

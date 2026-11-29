@@ -21,3 +21,28 @@ def _isolated_session_run_id_cache():
     _generated_run_id.cache_clear()
     yield
     _generated_run_id.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _mock_cluster_versions(monkeypatch):
+    """Reporting unit tests must never contact clusters."""
+    from reporting import versions
+
+    versions.get_session_versions.cache_clear()
+    for name in ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+    def unavailable(*args, **kwargs):
+        raise AssertionError("mocked cluster unavailable")
+
+    monkeypatch.setattr(versions, "run_oc", unavailable)
+    for name in (
+        "RAMENDR_ODF_CSV_PREFIX",
+        "RAMENDR_ODF_VERSION",
+        "RAMENDR_OCP_VERSION",
+        "RAMENDR_EXPECTED_OCP_VERSION",
+        "JIRA_REPORT_BLOCKED",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    yield
+    versions.get_session_versions.cache_clear()
