@@ -10,7 +10,7 @@ set -euo pipefail
 # This script is based on the deployment flow currently used in the forked
 # starter kit's `redeploy.sh`, but it decouples upstream content by cloning:
 #   https://github.com/elsapassaro/ramendr-starter-kit.git
-# at a pinned commit on odf-4.22.8.1 and applying overrides from this repository.
+# at a pinned commit on odf-4.22.13-rc and applying overrides from this repository.
 #
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

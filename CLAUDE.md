@@ -20,8 +20,8 @@ The entrypoint is `scripts/redeploy.sh`.
 
 **Upstream pinning (single fork, all variants):**
 
-- Local checkout and default pin: `elsapassaro/ramendr-starter-kit` branch `odf-4.22.8.1` at
-  `81ec4e5c6bbbf95613900d70a236a7f91f5ef744` (upstream v1.3 + QE odf overrides). Override with
+- Local checkout and default pin: `elsapassaro/ramendr-starter-kit` branch `odf-4.22.13-rc` at
+  `265e1932d77c473955ab843d65c69a9fde200ea6` (upstream v1.3 + QE odf overrides). Override with
   `UPSTREAM_REPO` / `UPSTREAM_REF` / `UPSTREAM_BRANCH`.
 - `redeploy.sh` patches `main.variant` and sets `byoc: true` in the local checkout. Preview RHDR
   (`rhdr-catalog`, `rhdr-multicluster-operator`, GitOps `extraObjects` IDMS) is already committed
@@ -30,7 +30,7 @@ The entrypoint is `scripts/redeploy.sh`.
   the fork branch commits the matching variant.
 
 Customizations (Windows edge VMs, additionalPvcDisks, byoc cluster names, ODF channel pins,
-cost-optimized values, RHDR Quay IDMS) live in the fork's `odf-4.22.8.1` branch under
+cost-optimized values, RHDR Quay IDMS) live in the fork's `odf-4.22.13-rc` branch under
 `overrides/` and values files. Partner BOMs live under `variants/<name>/` in the configured
 fork checkout. Local edits next to the checkout do not affect Argo CD.
 
