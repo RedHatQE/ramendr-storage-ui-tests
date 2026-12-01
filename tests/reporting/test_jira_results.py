@@ -75,6 +75,33 @@ def test_build_summary_falls_back_to_not_supplied_for_empty_string_compose():
     )
 
 
+@pytest.mark.parametrize(
+    "scenario,compose",
+    [
+        ("scenario" * 100, "short"),
+        ("short", "compose" * 100),
+        ("scenario" * 100, "compose" * 100),
+    ],
+)
+def test_summary_preserves_full_run_id_when_other_segments_are_long(scenario, compose):
+    run_id = "run-correlation-" + "r" * 60
+    summary = build_summary(
+        "VIRTDR-392", scenario, compose, run_id, "4.22.19", "4.22.1"
+    )
+    assert len(summary) <= 255
+    assert summary.endswith(" | " + run_id)
+    assert "OCP 4.22.19 | ODF 4.22.1" in summary
+    if len(scenario) < 20:
+        assert " | short | " in summary
+    if len(compose) < 20:
+        assert " | short | " in summary
+
+
+def test_summary_rejects_an_unrepresentable_run_id_instead_of_silently_losing_it():
+    with pytest.raises(ValueError, match="run_id cannot fit"):
+        build_summary("VIRTDR-392", "Failover", None, "r" * 300)
+
+
 # --------------------------------------------------------------------------
 # ADF description
 # --------------------------------------------------------------------------

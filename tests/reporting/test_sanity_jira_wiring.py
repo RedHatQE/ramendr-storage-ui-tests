@@ -471,7 +471,7 @@ def test_failure_before_failover_initiation_reports_no_jira_result(monkeypatch):
             monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
         )
 
-    # initiate_failover_dialog() was never reached -> failover_initiated
+    # click_failover_initiate() was never reached -> failover_initiated
     # stayed False -> no Jira Test Result may exist for either scenario.
     assert client.created == []
     assert client.outcome_for_parent("VIRTDR-392") is None
@@ -481,7 +481,7 @@ def test_failure_before_failover_initiation_reports_no_jira_result(monkeypatch):
 def test_failure_before_relocate_initiation_reports_no_jira_result(monkeypatch):
     """Resumes from a completed failover (so relocate_reporter is the one
     under test in isolation): the baseline snapshot for relocate raises
-    before initiate_relocate_dialog() runs, so relocate_was_initiated stays
+    before click_relocate_initiate() succeeds, so relocate_was_initiated stays
     False and VIRTDR-389 must get no Jira Test Result. VIRTDR-392 also
     gets none, since resuming into post_failover never opens that boundary."""
     client = FakeSanityJiraClient()
@@ -715,7 +715,7 @@ def test_force_full_failover_pass_then_relocate_fail_reported_independently(
 # Regression coverage: _run_force_full_sanity_dr_flow previously wrapped
 # dialog validation/baseline-snapshot steps INSIDE the `with
 # jira_test_case_result(...)` block, so a precondition failure before
-# initiate_failover_dialog()/initiate_relocate_dialog() would have
+# click_failover_initiate()/click_relocate_initiate() would have
 # fabricated a Jira FAIL for a DR action that was never actually attempted
 # -- the same bug the adaptive flow's *_initiated-flag gating (tested
 # above) already avoided. _run_force_full_sanity_dr_flow now uses the same
@@ -749,7 +749,7 @@ def test_force_full_failure_before_failover_initiation_reports_no_jira_result(
             monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
         )
 
-    # initiate_failover_dialog() was never reached -> failover_initiated
+    # click_failover_initiate() was never reached -> failover_initiated
     # stayed False -> no Jira Test Result may exist for either scenario.
     assert client.created == []
     assert client.outcome_for_parent("VIRTDR-392") is None
@@ -760,7 +760,7 @@ def test_force_full_failure_before_relocate_initiation_reports_no_jira_result(
     monkeypatch,
 ):
     """Failover genuinely passes and closes PASS; the baseline snapshot for
-    relocate then raises before initiate_relocate_dialog() runs, so
+    relocate then raises before click_relocate_initiate() succeeds, so
     relocate_initiated stays False and VIRTDR-389 must get no Jira Test
     Result. VIRTDR-392 keeps its already-committed PASS."""
     client = FakeSanityJiraClient()

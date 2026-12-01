@@ -218,14 +218,21 @@ before fixtures/tests can initiate DR. The reporter's client setup also captures
 it for direct sanity use. Reporting disabled makes no discovery calls.
 All detection uses `utils.oc.run_oc` with the hub, primary and secondary
 kubeconfigs from `config.settings`, with a 15-second timeout per query.
+The three cluster roles are read concurrently; all reads finish before the
+snapshot is returned and any DR action can start. Queries within one role
+remain sequential.
 No TLS settings or kubeconfigs are changed.
 
 - OCP: `oc get clusterversion version -o json`, choosing the Completed
-  history entry with the newest `startedTime`; Partial entries are ignored.
+  readable history entry with the newest `startedTime`; Partial entries and
+  malformed entries are ignored individually. An entry needs a nonblank version
+  and a valid timestamp with a timezone. If none qualify, OCP is `unknown`.
 - ODF: `oc get csv -A -o json`, only when `RAMENDR_ODF_CSV_PREFIX` is set.
   Match `metadata.name.startswith(prefix)` and require exactly one CSV in
   `Succeeded` phase; read its full `spec.version`. Missing or ambiguous
   matches use `unknown`. There is no built-in operator name or prefix.
+  No matching CSV is logged at INFO (normal on a hub that runs only the
+  multicluster orchestrator); ambiguous matches and failed reads log warnings.
 - Workload host: query running, non-deleting VM instances in `gitops-vms`
   on both managed clusters. Both reads must succeed and exactly one cluster
   must have running VMIs. Otherwise the host and selected versions are
@@ -239,12 +246,18 @@ Every Test Result carries `ramen-dr`, `automation`, `backend-odf`, and
 `ocp-<x.y.z>` / `odf-<x.y.z>` (or `ocp-unknown` / `odf-unknown`). Labels
 remove prerelease/build suffixes; full versions appear in the description,
 alongside the starting host and all three observed cluster versions. The
-summary contains `OCP <v> | ODF <v>` and is capped at 255 characters.
+summary contains `OCP <v> | ODF <v>` and is capped at 255 characters. Long
+scenario/compose segments are shortened to preserve the version prefix and
+complete run ID. If the prefix and run ID alone cannot fit, reporting returns
+an error rather than silently dropping the correlation ID.
 
-Different observed cluster versions, including known-versus-unknown values,
-add `version-mismatch` and produce a warning. Optional
-`RAMENDR_EXPECTED_OCP_VERSION` is compared exactly to the detected starting
-workload OCP version, before overrides. A difference (including unknown)
+Different observed OCP versions across hub/primary/secondary, or different ODF
+versions between primary and secondary, including known-versus-unknown values,
+add `version-mismatch` and produce a warning. Hub ODF is still described, but is
+excluded from comparison because its orchestrator may not have the managed
+clusters' ODF CSV. Optional `RAMENDR_EXPECTED_OCP_VERSION` is compared to the
+detected starting workload OCP version as normalized x.y.z, before overrides;
+prerelease/build suffixes do not affect that expectation. A difference (including unknown)
 also adds `version-mismatch` and logs expected and observed versions.
 
 Use labels directly in JQL, without a custom field:
@@ -315,8 +328,10 @@ mutually exclusive. Explicit mode never reads clusters and never substitutes
 environment versions for missing arguments. Versions must contain a complete
 x.y.z, optionally with prerelease/build suffixes. Cluster mode uses the shared
 detector and its explicit override rules; it rejects unreadable/unknown versions
-before attempting any Jira write. It still needs a configured ODF CSV prefix
-(or explicit ODF override) and an identifiable starting workload host. No Dell
+before attempting any Jira write. Detecting ODF needs a configured CSV prefix,
+unless `RAMENDR_ODF_VERSION` overrides it. An identifiable starting workload host
+is needed for each version without an override. With both environment overrides,
+an unknown host is accepted and remains unknown in the description. No Dell
 operator CSV or cluster layout is guessed. With explicit versions, unobserved
 cluster versions and workload host remain `unknown` in the description.
 

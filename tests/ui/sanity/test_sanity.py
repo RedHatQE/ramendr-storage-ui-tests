@@ -1077,10 +1077,11 @@ def _run_force_full_sanity_dr_flow(
     ``close_success()`` / ``close_failure()`` pattern as the adaptive/resume
     flow below (rather than a bare ``with`` block spanning dialog
     validation too): a boundary is only ever closed with **FAIL** if this
-    invocation actually reached ``initiate_failover_dialog()`` /
-    ``initiate_relocate_dialog()`` -- a precondition/dialog-validation
-    failure before that point re-raises and optionally reports BLOCKED
-    when JIRA_REPORT_BLOCKED is enabled. It can never report FAIL.
+    invocation successfully returned from ``click_failover_initiate()`` /
+    ``click_relocate_initiate()`` before waiting for the dialog to close.
+    A precondition/dialog-validation failure before that point re-raises and
+    optionally reports BLOCKED when JIRA_REPORT_BLOCKED is enabled. It can
+    never report FAIL.
     """
     jira_client, jira_config, run_id = _jira_reporting_setup()
 
@@ -1157,7 +1158,7 @@ def _run_force_full_sanity_dr_flow(
     except BaseException as exc:
         # Only report FAIL for a DR action this invocation actually
         # initiated -- never for a precondition/dialog-validation/baseline
-        # failure that preceded initiate_failover_dialog().
+        # failure that preceded click_failover_initiate().
         if failover_initiated:
             failover_reporter.close_failure(exc)
         else:
@@ -1227,7 +1228,7 @@ def _run_force_full_sanity_dr_flow(
     except BaseException as exc:
         # Only report FAIL for a DR action this invocation actually
         # initiated -- never for a precondition/dialog-validation/baseline
-        # failure that preceded initiate_relocate_dialog().
+        # failure that preceded click_relocate_initiate().
         if relocate_initiated:
             relocate_reporter.close_failure(exc)
         else:

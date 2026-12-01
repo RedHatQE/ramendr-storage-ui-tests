@@ -121,7 +121,20 @@ def build_summary(
     """
     compose = compose_version or _COMPOSE_NOT_SUPPLIED_SUMMARY
     prefix = f"Ramen DR | {test_case_key} | OCP {ocp_version or _UNKNOWN} | ODF {odf_version or _UNKNOWN}"
-    return f"{prefix} | {scenario} | {compose} | {run_id}"[:255]
+    available = 255 - len(f"{prefix} |  |  | {run_id}")
+    if available < 0:
+        raise ValueError(
+            "Version prefix and run_id cannot fit in a 255-character summary"
+        )
+    if len(scenario) + len(compose) > available:
+        # Reserve the correlation id and versions; share the remaining space
+        # between scenario and compose, retaining short segments in full.
+        scenario_budget = min(
+            len(scenario), max(available // 2, available - len(compose))
+        )
+        scenario = scenario[:scenario_budget]
+        compose = compose[: available - scenario_budget]
+    return f"{prefix} | {scenario} | {compose} | {run_id}"
 
 
 def _sanitize_failure_summary(text: str) -> str:

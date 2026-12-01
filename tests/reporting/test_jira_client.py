@@ -38,17 +38,26 @@ class FakeResponse:
 
 
 class FakeSession:
-    """Records every POST call and returns queued canned responses in order."""
+    """Records writes and returns queued canned responses in order."""
 
-    def __init__(self, post_responses=None):
+    def __init__(self, post_responses=None, put_responses=None):
         self.post_responses = list(post_responses or [])
         self.post_calls: list[dict] = []
+        self.put_responses = list(put_responses or [])
+        self.put_calls: list[dict] = []
         self.headers: dict = {}
         self.auth = None
 
     def post(self, url, json=None, timeout=None):
         self.post_calls.append({"url": url, "json": json, "timeout": timeout})
         response = self.post_responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def put(self, url, json=None, timeout=None):
+        self.put_calls.append({"url": url, "json": json, "timeout": timeout})
+        response = self.put_responses.pop(0)
         if isinstance(response, Exception):
             raise response
         return response
@@ -62,8 +71,8 @@ def _config(**overrides) -> JiraConfig:
     return JiraConfig(**defaults)
 
 
-def _client(post_responses=None) -> tuple[JiraClient, FakeSession]:
-    session = FakeSession(post_responses=post_responses)
+def _client(post_responses=None, put_responses=None) -> tuple[JiraClient, FakeSession]:
+    session = FakeSession(post_responses=post_responses, put_responses=put_responses)
     return JiraClient(_config(), session=session), session
 
 
@@ -162,6 +171,57 @@ def test_transition_issue_coerces_transition_id_to_string():
     client, session = _client(post_responses=[FakeResponse(204, content=b"")])
     client.transition_issue("RHELTEST-9001", 3)
     assert session.post_calls[0]["json"] == {"transition": {"id": "3"}}
+
+
+@pytest.mark.parametrize(
+    "status,error",
+    [
+        (400, JiraWriteError),
+        (401, JiraAuthenticationError),
+        (403, JiraPermissionError),
+        (429, JiraWriteError),
+        (500, JiraWriteError),
+    ],
+)
+def test_label_add_preserves_error_contract_without_retry(status, error):
+    client, session = _client(
+        put_responses=[
+            FakeResponse(
+                status,
+                {
+                    "errorMessages": ["Cannot edit parent"],
+                    "errors": {"labels": "Field does not exist"},
+                    "raw": "unstructured data must not appear",
+                },
+                headers={"Authorization": _TOKEN},
+            )
+        ]
+    )
+    with pytest.raises(error) as exc:
+        client.add_label("VIRTDR-392", "marker")
+    message = str(exc.value)
+    assert "PUT issue/VIRTDR-392" in message
+    assert "Cannot edit parent" in message
+    assert "labels: Field does not exist" in message
+    assert "unstructured data" not in message
+    assert _TOKEN not in message and _EMAIL not in message
+    assert len(session.put_calls) == 1
+    assert session.put_calls[0]["json"] == {"update": {"labels": [{"add": "marker"}]}}
+
+
+def test_label_add_error_details_are_bounded_and_non_json_is_safe():
+    client, session = _client(
+        put_responses=[
+            FakeResponse(400, {"errorMessages": ["x" * 10000]}),
+            FakeResponse(500, content=b"not JSON"),
+        ]
+    )
+    with pytest.raises(JiraWriteError) as exc:
+        client.add_label("VIRTDR-392", "marker")
+    assert len(str(exc.value)) < 1000
+    with pytest.raises(JiraWriteError, match="non-JSON error body"):
+        client.add_label("VIRTDR-392", "marker")
+    assert len(session.put_calls) == 2  # Two explicit requests, each attempted once.
 
 
 # --------------------------------------------------------------------------

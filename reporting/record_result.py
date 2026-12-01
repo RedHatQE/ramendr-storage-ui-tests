@@ -67,7 +67,9 @@ def main(argv: list[str] | None = None) -> int:
     odf = snapshot.selected.odf if snapshot else args.odf
     if any(label_version(v) == "unknown" for v in (ocp, odf)):
         parser.error(
-            "both cluster versions must be readable; provide explicit --ocp and --odf instead"
+            "both cluster versions must be readable: configure RAMENDR_ODF_CSV_PREFIX "
+            "(or RAMENDR_ODF_VERSION) and identify a workload host for versions "
+            "without overrides, or provide explicit --ocp and --odf instead"
         )
 
     try:

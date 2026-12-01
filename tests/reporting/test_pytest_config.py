@@ -1,4 +1,4 @@
-"""Exercise the console entrypoint without an implicit repository sys.path."""
+"""Exercise the documented module entrypoint without PYTHONPATH."""
 
 import os
 from pathlib import Path
@@ -16,7 +16,9 @@ def test_pytest_collects_without_pythonpath(tmp_path):
     env.pop("PYTHONPATH", None)
     result = subprocess.run(
         [
-            str(Path(sys.executable).parent / "pytest"),
+            sys.executable,
+            "-m",
+            "pytest",
             "tests/ui/sanity",
             "--collect-only",
             "-q",
@@ -28,4 +30,4 @@ def test_pytest_collects_without_pythonpath(tmp_path):
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "3 tests collected" in result.stdout
+    assert "::test_sanity_disaster_recovery_ui" in result.stdout

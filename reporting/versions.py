@@ -7,8 +7,9 @@ import json
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 from utils.oc import run_oc
 
@@ -50,15 +51,23 @@ class VersionSnapshot:
     @property
     def mismatch(self) -> bool:
         clusters = (self.hub, self.primary, self.secondary)
-        differs = any(
-            len({getattr(c, kind) for c in clusters}) > 1 for kind in ("ocp", "odf")
+        # The hub may run only the multicluster orchestrator, not the managed
+        # clusters' ODF CSV. Keep its observation without comparing unlike roles.
+        differs = len({c.ocp for c in clusters}) > 1 or (
+            self.primary.odf != self.secondary.odf
         )
         # Compare expectation against observation, never against the override.
         observed = getattr(self, self.workload_cluster, ClusterVersions()).ocp
-        return differs or bool(self.expected_ocp and observed != self.expected_ocp)
+        expected = label_version(self.expected_ocp)
+        expectation_differs = bool(self.expected_ocp) and (
+            label_version(observed) != expected
+            if expected != UNKNOWN
+            else observed != self.expected_ocp
+        )
+        return differs or expectation_differs
 
 
-def _read(args: list[str], kubeconfig: str, role: str):
+def _read(args: list[str], kubeconfig: str, role: str, *, resource: str):
     try:
         data = json.loads(run_oc(args, kubeconfig, timeout_seconds=15))
         if not isinstance(data, dict):
@@ -67,105 +76,137 @@ def _read(args: list[str], kubeconfig: str, role: str):
     except Exception:
         # run_oc errors can include stderr: do not echo them or credentials.
         logger.warning(
-            "Version detection: unable to read %s on %s; using unknown", args[1], role
+            "Version detection: unable to read %s on %s; using unknown", resource, role
         )
         return {}
 
 
 def _ocp(data: dict) -> str:
-    completed = [
-        h
-        for h in data.get("status", {}).get("history", [])
-        if h.get("state") == "Completed"
-    ]
-    if not completed:
-        return UNKNOWN
+    completed = []
+    for entry in data.get("status", {}).get("history", []):
+        if not isinstance(entry, dict) or entry.get("state") != "Completed":
+            continue
+        value, started = entry.get("version"), entry.get("startedTime")
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or not isinstance(started, str)
+        ):
+            continue
+        try:
+            timestamp = datetime.fromisoformat(started.replace("Z", "+00:00"))
+            if timestamp.tzinfo is None:
+                continue
+        except ValueError:
+            continue
+        completed.append((timestamp.astimezone(timezone.utc), value.strip()))
+    # An undated entry cannot establish the newest completed version.
+    return max(completed, key=lambda item: item[0])[1] if completed else UNKNOWN
 
-    def started(entry):
-        return datetime.fromisoformat(entry["startedTime"].replace("Z", "+00:00"))
 
-    value = max(completed, key=started).get("version")
-    return value.strip() if isinstance(value, str) and value.strip() else UNKNOWN
+def _detect_cluster(
+    role: str, kubeconfig: str, prefix: str
+) -> tuple[ClusterVersions, bool | None]:
+    """Read one role independently; None means workload data was unavailable."""
+    ocp = odf = UNKNOWN
+    try:
+        ocp = _ocp(
+            _read(
+                ["get", "clusterversion", "version", "-o", "json"],
+                kubeconfig,
+                role,
+                resource="clusterversion",
+            )
+        )
+    except Exception:
+        logger.warning("Version detection: invalid OCP data on %s; using unknown", role)
+    if prefix:
+        try:
+            data = _read(
+                ["get", "csv", "-A", "-o", "json"], kubeconfig, role, resource="csv"
+            )
+            matches = [
+                i
+                for i in data.get("items", [])
+                if i.get("metadata", {}).get("name", "").startswith(prefix)
+                and i.get("status", {}).get("phase") == "Succeeded"
+            ]
+            if len(matches) == 1:
+                value = matches[0].get("spec", {}).get("version")
+                odf = (
+                    value.strip()
+                    if isinstance(value, str) and value.strip()
+                    else UNKNOWN
+                )
+            elif matches:
+                logger.warning(
+                    "Version detection: ambiguous ODF CSV on %s; using unknown", role
+                )
+            else:
+                logger.info(
+                    "Version detection: no matching ODF CSV on %s; using unknown", role
+                )
+        except Exception:
+            logger.warning(
+                "Version detection: invalid ODF data on %s; using unknown", role
+            )
+    running = None
+    if role != "hub":
+        try:
+            vmis = _read(
+                ["get", "vmi", "-n", "gitops-vms", "-o", "json"],
+                kubeconfig,
+                role,
+                resource="vmi",
+            )
+            items = vmis.get("items")
+            if not isinstance(items, list):
+                raise ValueError("VMI items must be a list")
+            # A host is usable only after every item has been validated.
+            running = False
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError("VMI item must be an object")
+                status = item.get("status", {})
+                metadata = item.get("metadata", {})
+                if not isinstance(status, dict) or not isinstance(metadata, dict):
+                    raise ValueError("VMI status and metadata must be objects")
+                phase = status.get("phase")
+                deleting = metadata.get("deletionTimestamp")
+                if (not isinstance(phase, str) or not phase) or (
+                    deleting is not None and not isinstance(deleting, str)
+                ):
+                    raise ValueError("Invalid VMI phase or deletion timestamp")
+                if phase == "Running" and not deleting:
+                    running = True
+        except Exception:
+            running = None
+            logger.warning("Version detection: invalid workload data on %s", role)
+    return ClusterVersions(ocp, odf), running
 
 
 def detect_versions() -> VersionSnapshot:
-    """Read all three clusters once. Missing/ambiguous data stays unknown."""
-    # The manual CLI loads .env in main(), before settings are first needed.
+    """Read all three clusters concurrently, before any test can initiate DR."""
     from config import settings
 
     prefix = os.getenv("RAMENDR_ODF_CSV_PREFIX", "").strip()
-    clusters = {}
-    hosts = []
-    host_reads = 0
-    for role in ("hub", "primary", "secondary"):
-        kubeconfig = getattr(settings, role.upper() + "_KUBECONFIG")
-        ocp = odf = UNKNOWN
-        try:
-            ocp = _ocp(
-                _read(
-                    ["get", "clusterversion", "version", "-o", "json"], kubeconfig, role
-                )
+    roles = ("hub", "primary", "secondary")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {
+            role: pool.submit(
+                _detect_cluster,
+                role,
+                getattr(settings, role.upper() + "_KUBECONFIG"),
+                prefix,
             )
-        except Exception:
-            logger.warning(
-                "Version detection: invalid OCP data on %s; using unknown", role
-            )
-        if prefix:
-            try:
-                data = _read(["get", "csv", "-A", "-o", "json"], kubeconfig, role)
-                matches = [
-                    i
-                    for i in data.get("items", [])
-                    if i.get("metadata", {}).get("name", "").startswith(prefix)
-                    and i.get("status", {}).get("phase") == "Succeeded"
-                ]
-                if len(matches) == 1:
-                    value = matches[0].get("spec", {}).get("version")
-                    odf = (
-                        value.strip()
-                        if isinstance(value, str) and value.strip()
-                        else UNKNOWN
-                    )
-                else:
-                    logger.warning(
-                        "Version detection: missing or ambiguous ODF CSV on %s; using unknown",
-                        role,
-                    )
-            except Exception:
-                logger.warning(
-                    "Version detection: invalid ODF data on %s; using unknown", role
-                )
-        clusters[role] = ClusterVersions(ocp, odf)
-        if role != "hub":
-            try:
-                vmis = _read(
-                    ["get", "vmi", "-n", "gitops-vms", "-o", "json"], kubeconfig, role
-                )
-                items = vmis.get("items")
-                if not isinstance(items, list):
-                    raise ValueError("VMI items must be a list")
-                running = False
-                for item in items:
-                    if not isinstance(item, dict):
-                        raise ValueError("VMI item must be an object")
-                    status = item.get("status", {})
-                    metadata = item.get("metadata", {})
-                    if not isinstance(status, dict) or not isinstance(metadata, dict):
-                        raise ValueError("VMI status and metadata must be objects")
-                    phase = status.get("phase")
-                    deleting = metadata.get("deletionTimestamp")
-                    if (not isinstance(phase, str) or not phase) or (
-                        deleting is not None and not isinstance(deleting, str)
-                    ):
-                        raise ValueError("Invalid VMI phase or deletion timestamp")
-                    if phase == "Running" and not deleting:
-                        running = True
-                # Validate every item before recording either a read or a host.
-                host_reads += 1
-                if running:
-                    hosts.append(role)
-            except Exception:
-                logger.warning("Version detection: invalid workload data on %s", role)
+            for role in roles
+        }
+        observations = {role: future.result() for role, future in futures.items()}
+    clusters = {role: value[0] for role, value in observations.items()}
+    hosts = [role for role in ("primary", "secondary") if observations[role][1] is True]
+    host_reads = sum(
+        observations[role][1] is not None for role in ("primary", "secondary")
+    )
     # Both managed cluster reads must succeed to establish a unique host.
     host = hosts[0] if len(hosts) == 1 and host_reads == 2 else UNKNOWN
     snapshot = VersionSnapshot(

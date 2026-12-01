@@ -10,6 +10,8 @@ from reporting.jira_client import (
     JiraClient,
     JiraConfig,
     JiraAmbiguousWriteError,
+    JiraAuthenticationError,
+    JiraPermissionError,
     JiraWriteError,
 )
 from reporting.jira_config import reporting_config_from_env
@@ -131,6 +133,7 @@ def test_summary_limit_retains_version_segment_with_long_scenario():
     )
     assert len(summary) <= 255
     assert "OCP 4.22.19 | ODF 4.22.1" in summary
+    assert summary.endswith(" | run")
 
 
 @pytest.mark.parametrize("status", [204, 400, 401, 403, 500, "network"])
@@ -149,7 +152,11 @@ def test_client_label_add_is_one_put_and_never_replaces_labels(status):
         client.add_label("VIRTDR-392", "tp-executed-ocp-4.22.19")
     else:
         with pytest.raises(
-            JiraAmbiguousWriteError if status == "network" else JiraWriteError
+            {
+                "network": JiraAmbiguousWriteError,
+                401: JiraAuthenticationError,
+                403: JiraPermissionError,
+            }.get(status, JiraWriteError)
         ):
             client.add_label("VIRTDR-392", "tp-executed-ocp-4.22.19")
     session.put.assert_called_once_with(

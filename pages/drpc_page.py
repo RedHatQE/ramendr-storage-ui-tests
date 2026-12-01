@@ -356,7 +356,10 @@ class DRPCPage(BasePage):
         ).not_to_be_visible(timeout=10_000)
 
     def initiate_failover_dialog(self):
-        """Initiate failover and wait for the popup to close."""
+        """Convenience wrapper: click_failover_initiate, then wait for closure.
+
+        Call the two methods separately when tracking the initiation boundary.
+        """
         self.click_failover_initiate()
         self.wait_for_failover_dialog_closed()
 
@@ -412,7 +415,10 @@ class DRPCPage(BasePage):
         ).to_be_visible(timeout=10_000)
 
     def initiate_relocate_dialog(self):
-        """Initiate relocate and wait for the popup to close."""
+        """Convenience wrapper: click_relocate_initiate, then wait for closure.
+
+        Call the two methods separately when tracking the initiation boundary.
+        """
         self.click_relocate_initiate()
         self.wait_for_relocate_dialog_closed()
 

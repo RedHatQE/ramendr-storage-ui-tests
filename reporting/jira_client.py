@@ -48,7 +48,7 @@ class JiraPermissionError(JiraClientError):
 
 
 class JiraWriteError(JiraClientError):
-    """Raised when a write (POST) fails with a clear HTTP error response.
+    """Raised when a write fails with a clear HTTP error response.
 
     A response WAS received, so the outcome is known: Jira rejected the
     request (e.g. a validation error) and did not create/transition
@@ -58,7 +58,7 @@ class JiraWriteError(JiraClientError):
 
 
 class JiraAmbiguousWriteError(JiraClientError):
-    """Raised when a write (POST) fails before any response was received
+    """Raised when a write fails before any response was received
     (network error / timeout).
 
     The outcome is **unknown**: the request may have reached Jira and been
@@ -158,20 +158,11 @@ class JiraClient:
 
     def add_label(self, issue_key: str, label: str) -> None:
         """Add one label without replacing existing labels. One attempt only."""
-        path = f"issue/{issue_key}"
-        url = f"{self._config.base_url.rstrip('/')}/{_API_PREFIX}/{path}"
-        try:
-            response = self._session.put(
-                url,
-                json={"update": {"labels": [{"add": label}]}},
-                timeout=self._config.timeout,
-            )
-        except requests.RequestException as exc:
-            raise JiraAmbiguousWriteError(
-                f"PUT {path} failed before a response; do not retry"
-            ) from exc
-        if not response.ok:
-            raise JiraWriteError(f"PUT {path} failed: HTTP {response.status_code}")
+        self._write(
+            "PUT",
+            f"issue/{issue_key}",
+            json_body={"update": {"labels": [{"add": label}]}},
+        )
 
     def _post(self, path: str, *, json_body: dict[str, Any]) -> Any:
         """Issue a single POST against the Jira REST API v3. NEVER retried.
@@ -182,29 +173,35 @@ class JiraClient:
         explicit :class:`JiraAmbiguousWriteError` instead so they can decide
         what's safe to do next.
         """
+        return self._write("POST", path, json_body=json_body)
+
+    def _write(self, method: str, path: str, *, json_body: dict[str, Any]) -> Any:
+        """Send one write with the same bounded, sanitized error contract."""
         url = f"{self._config.base_url.rstrip('/')}/{_API_PREFIX}/{path.lstrip('/')}"
         try:
-            response = self._session.post(
+            response = getattr(self._session, method.lower())(
                 url, json=json_body, timeout=self._config.timeout
             )
         except requests.RequestException as exc:
             raise JiraAmbiguousWriteError(
-                f"POST {path} failed before a response was received (network "
+                f"{method} {path} failed before a response was received (network "
                 "error) -- the write may or may not have been applied; do not "
                 "blindly retry"
             ) from exc
 
         if response.status_code == 401:
             raise JiraAuthenticationError(
-                f"POST {path} failed: authentication invalid (HTTP 401)"
+                f"{method} {path} failed: authentication invalid (HTTP 401): "
+                f"{_sanitize_error_body(response)}"
             )
         if response.status_code == 403:
             raise JiraPermissionError(
-                f"POST {path} failed: missing permission (HTTP 403)"
+                f"{method} {path} failed: missing permission (HTTP 403): "
+                f"{_sanitize_error_body(response)}"
             )
         if not response.ok:
             raise JiraWriteError(
-                f"POST {path} failed: HTTP {response.status_code}: "
+                f"{method} {path} failed: HTTP {response.status_code}: "
                 f"{_sanitize_error_body(response)}"
             )
 

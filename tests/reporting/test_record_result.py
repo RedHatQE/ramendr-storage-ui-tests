@@ -157,7 +157,9 @@ def test_from_cluster_uses_selected_managed_cluster_and_shared_format(
 @pytest.mark.parametrize(
     "ocp,odf", [("unknown", "4.22.1"), ("4.22.19", "unknown"), ("unknown", "unknown")]
 )
-def test_unreadable_cluster_versions_rejected_before_jira(monkeypatch, ocp, odf):
+def test_unreadable_cluster_versions_rejected_before_jira(
+    monkeypatch, capsys, ocp, odf
+):
     monkeypatch.setattr(
         cli,
         "detect_versions",
@@ -173,6 +175,22 @@ def test_unreadable_cluster_versions_rejected_before_jira(monkeypatch, ocp, odf)
         cli.main(BASE + ["--from-cluster", "--write"])
     assert exc.value.code == 2
     builder.assert_not_called()
+    error = capsys.readouterr().err
+    assert "RAMENDR_ODF_CSV_PREFIX" in error
+    assert "workload host" in error
+
+
+def test_from_cluster_accepts_both_overrides_without_workload_host(monkeypatch, capsys):
+    snapshot = VersionSnapshot(ocp_override="4.22.19", odf_override="4.22.1")
+    monkeypatch.setattr(cli, "detect_versions", Mock(return_value=snapshot))
+    cli.main(BASE + ["--from-cluster"])
+    data = _read(capsys)
+    assert data["dry_run"]
+    assert "ocp-4.22.19" in data["create"]["fields"]["labels"]
+    assert "odf-4.22.1" in data["create"]["fields"]["labels"]
+    assert "Workload cluster at session start: unknown" in json.dumps(
+        data["create"]["fields"]["description"]
+    )
 
 
 @pytest.mark.parametrize("outcome", ["PASS", "FAIL", "BLOCKED"])

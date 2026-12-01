@@ -2,6 +2,7 @@
 
 import json
 from unittest.mock import Mock
+from threading import Barrier
 
 import pytest
 
@@ -140,7 +141,13 @@ def test_overrides_win_even_when_clusters_are_unreachable(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "expected, mismatch", [("4.22.19+build.7", False), ("4.21.0", True)]
+    "expected, mismatch",
+    [
+        ("4.22.19+build.7", False),
+        ("4.22.19", False),
+        ("4.22.19-0.nightly.1", False),
+        ("4.21.0", True),
+    ],
 )
 def test_expected_compares_observation_not_override(
     monkeypatch, caplog, expected, mismatch
@@ -295,3 +302,116 @@ def test_malformed_managed_workload_read_cannot_select_a_host(
     snapshot = versions.detect_versions()
     assert snapshot.workload_cluster == "unknown"
     assert snapshot.selected == versions.ClusterVersions()
+
+
+@pytest.mark.parametrize("hub_odf", ["unknown", "4.21.0"])
+def test_hub_odf_does_not_create_a_managed_cluster_mismatch(
+    monkeypatch, caplog, hub_odf
+):
+    _mock_oc(monkeypatch)
+    original = versions.run_oc
+
+    def hub_csv(args, kubeconfig, **kwargs):
+        if args[1] == "csv" and kubeconfig == "hub":
+            return json.dumps(
+                {
+                    "items": []
+                    if hub_odf == "unknown"
+                    else [
+                        {
+                            "metadata": {"name": "chosen-by-user.hub"},
+                            "spec": {"version": hub_odf},
+                            "status": {"phase": "Succeeded"},
+                        }
+                    ]
+                }
+            )
+        return original(args, kubeconfig, **kwargs)
+
+    monkeypatch.setattr(versions, "run_oc", hub_csv)
+    with caplog.at_level("INFO"):
+        snapshot = versions.detect_versions()
+    assert snapshot.hub.odf == hub_odf
+    assert not snapshot.mismatch
+    assert "Version mismatch" not in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_managed_odf_difference_and_hub_ocp_difference_still_mismatch():
+    same = versions.ClusterVersions("4.22.19", "4.22.1")
+    assert versions.VersionSnapshot(
+        hub=same, primary=same, secondary=versions.ClusterVersions("4.22.19", "4.22.2")
+    ).mismatch
+    assert versions.VersionSnapshot(
+        hub=versions.ClusterVersions("4.22.20"), primary=same, secondary=same
+    ).mismatch
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"state": "Completed", "version": "4.20.0"},
+        {"state": "Completed", "version": "4.20.0", "startedTime": None},
+        {"state": "Completed", "version": "4.20.0", "startedTime": "invalid"},
+        {"state": "Completed", "version": "4.20.0", "startedTime": "2026-01-01"},
+        {"state": "Completed", "version": None, "startedTime": "2027-01-01T00:00:00Z"},
+        None,
+    ],
+)
+def test_malformed_history_entry_preserves_readable_ocp(monkeypatch, malformed):
+    _mock_oc(monkeypatch)
+    original = versions.run_oc
+
+    def history(args, kubeconfig, **kwargs):
+        data = json.loads(original(args, kubeconfig, **kwargs))
+        if args[1] == "clusterversion":
+            data["status"]["history"].insert(0, malformed)
+        return json.dumps(data)
+
+    monkeypatch.setattr(versions, "run_oc", history)
+    snapshot = versions.detect_versions()
+    assert snapshot.selected.ocp == "4.22.19+build.7"
+    assert snapshot.hub.ocp == snapshot.primary.ocp == snapshot.secondary.ocp
+
+
+def test_history_without_readable_timestamps_stays_unknown():
+    assert (
+        versions._ocp(
+            {"status": {"history": [{"state": "Completed", "version": "4.22.19"}]}}
+        )
+        == "unknown"
+    )
+
+
+def test_expected_version_does_not_accept_unknown_observation_or_override():
+    snapshot = versions.VersionSnapshot(
+        workload_cluster="primary", expected_ocp="4.22.19", ocp_override="4.22.19"
+    )
+    assert snapshot.selected.ocp == "4.22.19"
+    assert snapshot.mismatch
+
+
+def test_read_failure_uses_explicit_resource_label(monkeypatch, caplog):
+    monkeypatch.setattr(
+        versions, "run_oc", Mock(side_effect=RuntimeError("sensitive stderr"))
+    )
+    assert versions._read([], "mock", "primary", resource="csv") == {}
+    assert "unable to read csv on primary" in caplog.text
+    assert "sensitive stderr" not in caplog.text
+
+
+def test_roles_are_captured_concurrently_and_joined_before_return(monkeypatch):
+    _mock_oc(monkeypatch)
+    original = versions.run_oc
+    together = Barrier(3, timeout=3)
+
+    def overlapping(args, kubeconfig, **kwargs):
+        if args[1] == "clusterversion":
+            together.wait()
+        return original(args, kubeconfig, **kwargs)
+
+    monkeypatch.setattr(versions, "run_oc", overlapping)
+    snapshot = versions.get_session_versions()
+    assert snapshot.selected.ocp == "4.22.19+build.7"
+    assert snapshot.secondary.odf == "4.22.1-rh.2"
+    assert versions.get_session_versions() is snapshot
