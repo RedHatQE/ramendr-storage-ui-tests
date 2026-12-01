@@ -830,8 +830,9 @@ def test_precondition_outcome_and_no_duplicates(
 @pytest.mark.parametrize("force_full", [False, True])
 @pytest.mark.parametrize("phase", ["failover", "relocate"])
 @pytest.mark.parametrize("failure_method", ["dialog", "initiate"])
+@pytest.mark.parametrize("failure_type", [AssertionError, pytest.fail.Exception])
 def test_pre_dialog_and_initiate_failures_are_blocked(
-    monkeypatch, force_full, phase, failure_method
+    monkeypatch, force_full, phase, failure_method, failure_type
 ):
     client = FakeSanityJiraClient()
     _patch_common(
@@ -849,10 +850,10 @@ def test_pre_dialog_and_initiate_failures_are_blocked(
     )
 
     def fail(self, *a, **kw):
-        raise AssertionError("pre-action failure")
+        raise failure_type("pre-action failure")
 
     monkeypatch.setattr(_FakeDRPCPage, method, fail)
-    with pytest.raises(AssertionError, match="pre-action"):
+    with pytest.raises(failure_type, match="pre-action"):
         _run_sanity_test(
             monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
         )
@@ -1009,35 +1010,41 @@ def test_popup_close_failure_after_click_is_fail(
 
 
 @pytest.mark.parametrize("force_full", [False, True])
+@pytest.mark.parametrize("backend_phase", ["Deployed", "Relocated"])
+@pytest.mark.parametrize("failure_stage", ["oltp", "login"])
 def test_startup_pytest_fail_reports_blocked_preserves_original(
-    monkeypatch, force_full
+    monkeypatch, force_full, backend_phase, failure_stage
 ):
     client = FakeSanityJiraClient()
     _patch_common(
         monkeypatch,
         initial_state=_HEALTHY_PRIMARY_FRESH,
-        backend_phase="Deployed",
+        backend_phase=backend_phase,
         client=client,
         force_full=force_full,
     )
     _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
     original = []
 
-    def fail():
+    def fail(*args):
         try:
-            pytest.fail("OLTP precondition failed")
+            pytest.fail(f"{failure_stage} precondition failed")
         except pytest.fail.Exception as exc:
             original.append(exc)
             raise
 
-    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", fail)
+    if failure_stage == "oltp":
+        monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", fail)
+    else:
+        monkeypatch.setattr(_FakeLoginPage, "login", fail)
     with pytest.raises(pytest.fail.Exception) as caught:
         _run_sanity_test(
             monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
         )
     assert caught.value is original[0]
-    assert client.outcome_for_parent("VIRTDR-392") == "5"
-    assert len(client.created) == 1
+    should_report = backend_phase == "Deployed" or force_full
+    assert client.outcome_for_parent("VIRTDR-392") == ("5" if should_report else None)
+    assert len(client.created) == int(should_report)
 
 
 @pytest.mark.parametrize(
@@ -1128,3 +1135,52 @@ def test_startup_skip_and_interrupt_never_enter_reporting(monkeypatch, failure):
     assert caught.value is failure
     read.assert_not_called()
     assert client.calls == []
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+@pytest.mark.parametrize("phase", ["failover", "relocate"])
+@pytest.mark.parametrize(
+    "failure_type", [pytest.skip.Exception, KeyboardInterrupt, SystemExit]
+)
+def test_dialog_cancellation_with_open_boundary_does_not_report(
+    monkeypatch, force_full, phase, failure_type
+):
+    from unittest.mock import Mock
+
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
+    failure = failure_type("cancel during dialog validation")
+    precondition = Mock()
+    monkeypatch.setattr(
+        jira_results.JiraScenarioReporter, "close_precondition_failure", precondition
+    )
+    initiated = Mock()
+    monkeypatch.setattr(_FakeDRPCPage, f"click_{phase}_initiate", initiated)
+
+    def cancel(self):
+        raise failure
+
+    monkeypatch.setattr(_FakeDRPCPage, f"assert_{phase}_dialog_contents", cancel)
+    with pytest.raises(failure_type) as caught:
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+
+    assert caught.value is failure
+    precondition.assert_not_called()
+    initiated.assert_not_called()
+    parent = "VIRTDR-392" if phase == "failover" else "VIRTDR-389"
+    assert client.outcome_for_parent(parent) is None
+    assert all(fields["parent"]["key"] != parent for _, fields in client.created)
+    # A completed failover remains PASS when relocation is cancelled.
+    if phase == "relocate":
+        assert client.outcome_for_parent("VIRTDR-392") == "3"
+    else:
+        assert client.calls == []

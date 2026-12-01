@@ -146,8 +146,8 @@ def _startup_precondition_scenario() -> str | None:
         state = _get_drpc_protected_condition()
         if (
             state.get("phase") == "Deployed"
-            and state.get("preferred_cluster") == "ocp-primary"
-        ):
+            or (_FORCE_FULL_SANITY and state.get("phase") == "Relocated")
+        ) and state.get("preferred_cluster") == "ocp-primary":
             return "failover_primary_to_secondary"
         if (
             not _FORCE_FULL_SANITY
@@ -1155,7 +1155,7 @@ def _run_force_full_sanity_dr_flow(
         )
         _assert_managed_clusters_available()
         _run_dr_data_validation(phase="failover", initiated_utc=failover_initiated_utc)
-    except BaseException as exc:
+    except (Exception, pytest.fail.Exception) as exc:
         # Only report FAIL for a DR action this invocation actually
         # initiated -- never for a precondition/dialog-validation/baseline
         # failure that preceded click_failover_initiate().
@@ -1225,7 +1225,7 @@ def _run_force_full_sanity_dr_flow(
         )
         _assert_managed_clusters_available()
         _run_dr_data_validation(phase="relocate", initiated_utc=relocate_initiated_utc)
-    except BaseException as exc:
+    except (Exception, pytest.fail.Exception) as exc:
         # Only report FAIL for a DR action this invocation actually
         # initiated -- never for a precondition/dialog-validation/baseline
         # failure that preceded click_relocate_initiate().
@@ -1457,7 +1457,10 @@ class TestUiSanity:
 
             drpc_backend = _get_drpc_protected_condition()
             drpc_phase = (drpc_backend.get("phase") or "").strip()
-            if state["cluster"] == "ocp-primary" and drpc_phase == "Deployed":
+            if state["cluster"] == "ocp-primary" and (
+                drpc_phase == "Deployed"
+                or (_FORCE_FULL_SANITY and drpc_phase == "Relocated")
+            ):
                 precondition_scenario = "failover_primary_to_secondary"
             elif (
                 not _FORCE_FULL_SANITY
@@ -1736,7 +1739,7 @@ class TestUiSanity:
             if relocate_reporter is not None:
                 relocate_reporter.close_success()
                 relocate_reporter = None
-        except BaseException as exc:
+        except (Exception, pytest.fail.Exception) as exc:
             # Report an initiated action as FAIL, or optionally report its
             # precondition failure as BLOCKED. Closed reporters cannot report
             # twice; always preserve the original exception.
