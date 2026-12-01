@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 
+from reporting.versions import VersionSnapshot
+
 
 class TestOutcome(str, Enum):
     """The three possible outcomes of one Ramen DR UI test execution.
@@ -65,11 +67,21 @@ class TestResultExecution:
     executed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     compose_version: str | None = None
     ocp_version: str | None = None
+    odf_version: str | None = None
+    versions: VersionSnapshot | None = None
     duration_seconds: float | None = None
     failure_summary: str | None = None
     test_function: str | None = None
+    execution_method: str = "automation"
+    backend: str = "odf"
+    bug: str | None = None
+    note: str | None = None
 
     def __post_init__(self) -> None:
+        if self.execution_method not in {"automation", "manual"}:
+            raise ValueError("execution_method must be automation or manual")
+        if self.backend not in {"odf", "dell-powerstore"}:
+            raise ValueError("backend must be odf or dell-powerstore")
         missing = [
             name
             for name, value in (

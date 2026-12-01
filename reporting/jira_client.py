@@ -1,12 +1,11 @@
-"""Minimal Jira Cloud REST API v3 client: create + transition issues.
+"""Minimal Jira Cloud REST API v3 client: create, transition and add labels.
 
 Deliberately thin: we already know (from a one-time, now-removed discovery
 pass against the production `VIRTDR` project) the project key, the "Test
 Result" issue type id, and the PASS/FAIL/BLOCKED transition ids -- see
 ``reporting/jira_config.py``'s defaults and ``reporting/jira_test_cases.py``'s
-static scenario -> Jira Test Case key map. This client has exactly the two
-write operations that static knowledge lets us call with confidence:
-``create_issue`` and ``transition_issue``. It does not re-fetch/re-validate
+static scenario -> Jira Test Case key map. The client supports three write operations using this static knowledge:
+``create_issue``, ``transition_issue`` and additive ``add_label``. It does not re-fetch/re-validate
 anything from Jira before or after -- see ``docs/jira-test-result-reporting.md``.
 
 Writes are **never** retried automatically: Jira issue creation and
@@ -49,7 +48,7 @@ class JiraPermissionError(JiraClientError):
 
 
 class JiraWriteError(JiraClientError):
-    """Raised when a write (POST) fails with a clear HTTP error response.
+    """Raised when a write fails with a clear HTTP error response.
 
     A response WAS received, so the outcome is known: Jira rejected the
     request (e.g. a validation error) and did not create/transition
@@ -59,7 +58,7 @@ class JiraWriteError(JiraClientError):
 
 
 class JiraAmbiguousWriteError(JiraClientError):
-    """Raised when a write (POST) fails before any response was received
+    """Raised when a write fails before any response was received
     (network error / timeout).
 
     The outcome is **unknown**: the request may have reached Jira and been
@@ -119,8 +118,8 @@ def config_from_env(env: Mapping[str, str] | None = None) -> JiraConfig:
 
 
 class JiraClient:
-    """Jira Cloud REST API v3 client: ``create_issue`` + ``transition_issue``
-    only. Neither is ever retried automatically (see module docstring)."""
+    """Jira Cloud REST API v3 client: create, transition, and label add.
+    No write is ever retried automatically (see module docstring)."""
 
     def __init__(
         self, config: JiraConfig, session: requests.Session | None = None
@@ -157,6 +156,14 @@ class JiraClient:
             json_body={"transition": {"id": str(transition_id)}},
         )
 
+    def add_label(self, issue_key: str, label: str) -> None:
+        """Add one label without replacing existing labels. One attempt only."""
+        self._write(
+            "PUT",
+            f"issue/{issue_key}",
+            json_body={"update": {"labels": [{"add": label}]}},
+        )
+
     def _post(self, path: str, *, json_body: dict[str, Any]) -> Any:
         """Issue a single POST against the Jira REST API v3. NEVER retried.
 
@@ -166,29 +173,35 @@ class JiraClient:
         explicit :class:`JiraAmbiguousWriteError` instead so they can decide
         what's safe to do next.
         """
+        return self._write("POST", path, json_body=json_body)
+
+    def _write(self, method: str, path: str, *, json_body: dict[str, Any]) -> Any:
+        """Send one write with the same bounded, sanitized error contract."""
         url = f"{self._config.base_url.rstrip('/')}/{_API_PREFIX}/{path.lstrip('/')}"
         try:
-            response = self._session.post(
+            response = getattr(self._session, method.lower())(
                 url, json=json_body, timeout=self._config.timeout
             )
         except requests.RequestException as exc:
             raise JiraAmbiguousWriteError(
-                f"POST {path} failed before a response was received (network "
+                f"{method} {path} failed before a response was received (network "
                 "error) -- the write may or may not have been applied; do not "
                 "blindly retry"
             ) from exc
 
         if response.status_code == 401:
             raise JiraAuthenticationError(
-                f"POST {path} failed: authentication invalid (HTTP 401)"
+                f"{method} {path} failed: authentication invalid (HTTP 401): "
+                f"{_sanitize_error_body(response)}"
             )
         if response.status_code == 403:
             raise JiraPermissionError(
-                f"POST {path} failed: missing permission (HTTP 403)"
+                f"{method} {path} failed: missing permission (HTTP 403): "
+                f"{_sanitize_error_body(response)}"
             )
         if not response.ok:
             raise JiraWriteError(
-                f"POST {path} failed: HTTP {response.status_code}: "
+                f"{method} {path} failed: HTTP {response.status_code}: "
                 f"{_sanitize_error_body(response)}"
             )
 

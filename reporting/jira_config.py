@@ -79,6 +79,8 @@ class JiraReportingConfig:
     compose_version: str | None
     ocp_version: str | None
     run_id: str | None
+    odf_version: str | None = None
+    report_blocked: bool = False
 
     def transition_id_for(self, outcome: TestOutcome) -> str:
         """Return the configured workflow transition id for an outcome."""
@@ -109,6 +111,7 @@ def reporting_config_from_env(
         report_results=_bool_env(source, "JIRA_REPORT_RESULTS", False),
         dry_run=_bool_env(source, "JIRA_REPORT_DRY_RUN", True),
         strict=_bool_env(source, "JIRA_REPORT_STRICT", False),
+        report_blocked=_bool_env(source, "JIRA_REPORT_BLOCKED", False),
         project_key=source.get("JIRA_PROJECT_KEY") or DEFAULT_PROJECT_KEY,
         test_result_issue_type_id=(
             source.get("JIRA_TEST_RESULT_ISSUE_TYPE_ID")
@@ -132,8 +135,8 @@ def reporting_config_from_env(
             source.get("JIRA_BLOCKED_TRANSITION_ID") or DEFAULT_BLOCKED_TRANSITION_ID
         ),
         compose_version=source.get("RAMENDR_COMPOSE_VERSION") or None,
-        # Keep the Jira reporting value separate from the installer input:
-        # Tekton obtains this from the running hub via ``oc version``.
+        # Explicit overrides take precedence over the session snapshot.
         ocp_version=source.get("RAMENDR_OCP_VERSION") or None,
         run_id=source.get("JIRA_RUN_ID") or None,
+        odf_version=source.get("RAMENDR_ODF_VERSION") or None,
     )

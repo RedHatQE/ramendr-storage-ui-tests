@@ -333,3 +333,20 @@ def test_two_scenarios_share_one_run_id_but_report_independently():
     assert relocate_fields["summary"].endswith(f"| {run_id}")
     assert client_failover.transitioned == ("RHELTEST-9001", "3")  # PASS
     assert client_relocate.transitioned == ("RHELTEST-9002", "4")  # FAIL
+
+
+def test_blocked_closes_boundary_once_and_never_becomes_fail():
+    client = FakeClient()
+    reporter = jira_test_case_result(
+        "failover_primary_to_secondary",
+        scenario="Failover",
+        run_id="run-1",
+        client=client,
+        config=_enabled_config(JIRA_REPORT_BLOCKED="true"),
+    ).start()
+    reporter.close_precondition_failure(AssertionError("precondition"))
+    reporter.close_precondition_failure(AssertionError("duplicate"))
+    reporter.close_failure(AssertionError("must not become FAIL"))
+    reporter.close_success()
+    assert client.calls.count("create_issue") == 1
+    assert client.transitioned == ("RHELTEST-9001", "5")

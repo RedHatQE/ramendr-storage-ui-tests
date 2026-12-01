@@ -2,8 +2,8 @@
 
 A thin, intentionally minimal integration: a static scenario -> Jira Test
 Case key map (``reporting.jira_test_cases``), a thin Jira Cloud REST API v3
-client with exactly two write operations -- ``create_issue()`` and
-``transition_issue()`` (``reporting.jira_client``) -- and the payload-
+client with create, transition and additive parent-label writes -- ``create_issue()``,
+``transition_issue()`` and ``add_label()`` (``reporting.jira_client``) -- and the payload-
 building/orchestration that calls them (``reporting.jira_results``).
 
 **Opt-in by default:** ``JIRA_REPORT_RESULTS`` defaults to ``false`` and

@@ -5,7 +5,7 @@ This is the single, central place local credentials/config for this repo
 ``reporting/jira_client.py``) can live on a developer machine instead of
 being exported by hand before every ``pytest`` invocation.
 
-This intentionally stays local to pytest so it does not import the
+This is used by pytest and the manual result CLI without importing the
 standalone DR-validation helpers in
 ``dr-validation/ramendr_dr_validation/db_audit.py`` and
 ``db_audit_mssql.py``. Keep their shared dotenv-style behavior aligned:
@@ -17,8 +17,10 @@ Precedence: real environment variables (shell export, CI secret store,
 values that are *not already set* (``os.environ.setdefault``), so this file
 is safe to source in any order relative to CI/shell exports.
 
-Scope: only ``pytest`` runs (via the root ``conftest.py``) load this file
-automatically. Standalone scripts under ``scripts/`` do not import this
+Scope: ``pytest`` (via root ``conftest.py``) and ``reporting.record_result``
+load this file automatically. ``RAMENDR_ENV_FILE`` selects an alternate file
+for isolated tests or CI; exported values still take priority.
+Standalone scripts under ``scripts/`` do not import this
 module and must continue to receive credentials via exported environment
 variables. This file is not read by -- and does not configure -- any
 Cursor MCP server; MCP processes get their environment from their own
@@ -45,7 +47,8 @@ def load_env_file(path: Path | str | None = None) -> None:
     file). Never raises on malformed lines -- lines without ``=`` or
     starting with ``#`` are silently skipped.
     """
-    env_path = Path(path) if path is not None else DEFAULT_ENV_PATH
+    selected_path = path if path is not None else os.getenv("RAMENDR_ENV_FILE")
+    env_path = Path(selected_path) if selected_path is not None else DEFAULT_ENV_PATH
     if not env_path.is_file():
         return
     for line in env_path.read_text(encoding="utf-8").splitlines():
