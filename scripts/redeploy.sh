@@ -145,6 +145,70 @@ export_hub_kube_auth() {
   fi
 }
 
+# BYOC (regional DR) requires hub/primary/secondary pod and service networks to
+# be mutually non-overlapping; validate_byoc.yml only checks this AFTER all three
+# clusters are installed, which wastes ~25 min and forces reinstalls because
+# clusterNetwork/serviceNetwork are immutable. Fail fast on the .bak configs.
+validate_install_config_networks() {
+  local out rc=0
+  out=$(python3 - "$HUB_INSTALL_DIR" "$PRIMARY_INSTALL_DIR" "$SECONDARY_INSTALL_DIR" <<'PY'
+import ipaddress
+import os
+import sys
+
+import yaml
+
+labels = ["hub", "primary", "secondary"]
+nets = {}
+for label, install_dir in zip(labels, sys.argv[1:4]):
+    path = os.path.join(install_dir, "install-config.yaml.bak")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh) or {}
+    except Exception as exc:  # noqa: BLE001 - report any parse/IO failure verbatim
+        print(f"cannot parse {path}: {exc}")
+        sys.exit(2)
+    networking = cfg.get("networking") or {}
+    cluster = [
+        ipaddress.ip_network(str(entry["cidr"]), strict=False)
+        for entry in (networking.get("clusterNetwork") or [])
+        if isinstance(entry, dict) and entry.get("cidr")
+    ]
+    service = []
+    for entry in networking.get("serviceNetwork") or []:
+        cidr = entry.get("cidr") if isinstance(entry, dict) else entry
+        if cidr:
+            service.append(ipaddress.ip_network(str(cidr), strict=False))
+    nets[label] = {"clusterNetwork": cluster, "serviceNetwork": service}
+
+problems = []
+for i, left in enumerate(labels):
+    for right in labels[i + 1:]:
+        for kind in ("clusterNetwork", "serviceNetwork"):
+            for a in nets[left][kind]:
+                for b in nets[right][kind]:
+                    if a.overlaps(b):
+                        problems.append(f"{left} {kind} {a} overlaps {right} {kind} {b}")
+
+if problems:
+    print("\n".join(problems))
+    sys.exit(1)
+PY
+) || rc=$?
+  if [[ $rc -eq 1 ]]; then
+    err "install-config backups have overlapping BYOC networks (upstream validate_byoc would fail after install):"
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && err "  $line"
+    done <<<"$out"
+    err "Fix clusterNetwork/serviceNetwork in the affected install-config.yaml.bak files and reinstall those clusters (pod/service CIDRs are immutable)."
+    return 1
+  elif [[ $rc -ne 0 ]]; then
+    err "Cannot validate install-config backups: $out"
+    return 1
+  fi
+  log "install-config networks are BYOC-safe (hub/primary/secondary pod and service CIDRs do not overlap)."
+}
+
 # Profiles:
 #   full              — local / full redeploy (default)
 #   destroy|install   — AWS + openshift-install tooling
@@ -342,6 +406,9 @@ PY
         missing=1
       fi
     done
+    if [[ $missing -eq 0 ]] && ! validate_install_config_networks; then
+      missing=1
+    fi
   fi
 
   if [[ "$profile" == "install-byoc" ]]; then

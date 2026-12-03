@@ -274,6 +274,9 @@ def _patch_common(
     monkeypatch.setattr(
         sanity, "_wait_for_failover_cleanup_release", lambda *a, **kw: None
     )
+    monkeypatch.setattr(
+        sanity, "_wait_for_failover_terminal_status", lambda *a, **kw: None
+    )
     monkeypatch.setattr(sanity, "_relocate_best_effort_progress", lambda *a, **kw: None)
     # _jira_reporting_setup() now builds its client via
     # reporting.jira_results.build_jira_client() rather than instantiating
@@ -323,6 +326,37 @@ def test_fresh_run_reports_failover_pass_and_relocate_pass(monkeypatch):
 
     assert client.outcome_for_parent("VIRTDR-392") == "3"  # PASS
     assert client.outcome_for_parent("VIRTDR-389") == "3"  # PASS
+
+
+def test_failover_cleanup_runs_before_terminal_status_wait(monkeypatch):
+    """Regression: Ramen can skip FailedOver and park in WaitOnUserToCleanUp.
+
+    The non-primary cleanup must be driven before the terminal UI wait, otherwise
+    the wait burns its timeout and cleanup never runs.
+    """
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+    )
+    _enable_jira_env(monkeypatch)
+    order: list[str] = []
+    monkeypatch.setattr(
+        sanity,
+        "_wait_for_failover_cleanup_release",
+        lambda *a, **kw: order.append("cleanup"),
+    )
+    monkeypatch.setattr(
+        sanity,
+        "_wait_for_failover_terminal_status",
+        lambda *a, **kw: order.append("terminal"),
+    )
+
+    _run_sanity_test(monkeypatch, run_dr_data_validation=_make_run_dr_data_validation())
+
+    assert order[:2] == ["cleanup", "terminal"], order
 
 
 def test_fresh_run_failover_and_relocate_share_one_run_id(monkeypatch):
@@ -968,10 +1002,10 @@ def test_resumed_failover_validation_is_relocate_precondition(monkeypatch):
     )
     _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
 
-    def fail(self, *a, **kw):
+    def fail(*a, **kw):
         raise AssertionError("resume not settled")
 
-    monkeypatch.setattr(_FakeDRPCPage, "wait_for_failover_complete_state", fail)
+    monkeypatch.setattr(sanity, "_wait_for_failover_terminal_status", fail)
     with pytest.raises(AssertionError, match="resume not settled"):
         _run_sanity_test(
             monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()

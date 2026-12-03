@@ -51,13 +51,16 @@ the new primary):
 
 Set `RAMENDR_SANITY_SKIP_DR_VALIDATION=1` (or `SKIP_DR_VALIDATION=1`) to skip.
 
-The failover wait is DRPC-aware: after the UI reads `FailedOver` the test polls the
-DRPC progression and runs the non-primary cleanup **once**, when Ramen first reports
-`WaitOnUserToCleanUp` (the source workload must be released before the target VMs can
-start — otherwise the old 30-minute VM wait deadlocked). No new volumes are created
-during a failover, so the cleanup is not repeated on a timer. If Ramen is still in
-that state `RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS` (default 300) later, the
-test checks the script's stuck-PVC classification once and, when it returns claims,
+The failover wait is DRPC-aware: right after the failover is initiated (before any
+terminal UI status is required) the test polls the DRPC progression and runs the
+non-primary cleanup **once**, when Ramen first reports `WaitOnUserToCleanUp` (the
+source workload must be released before the target VMs can start — otherwise the old
+30-minute VM wait deadlocked). No new volumes are created during a failover, so the
+cleanup is not repeated on a timer. The terminal UI wait that follows tolerates a
+brief `WaitOnUserToCleanUp` / `Replicating` window while the target VRG takes its
+first snapshot. If Ramen is still in that state
+`RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS` (default 300) later, the test
+checks the script's stuck-PVC classification once and, when it returns claims,
 runs the cleanup a second time with `--cleanup-stuck-pvcs`. It stops after
 `RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS` (default 900) and fails with the
 progression plus the source-VM list.

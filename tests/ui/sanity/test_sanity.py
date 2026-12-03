@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -942,6 +943,14 @@ _RELOCATE_COMPLETE_TIMEOUT_MS = int(
 _FAILOVER_CLEANUP_TIMEOUT_MS = int(
     float(os.getenv("RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS", "900")) * 1000
 )
+_FAILOVER_TERMINAL_STATUS_RE = re.compile(
+    r"FailedOver|Failover\s*complete|Healthy|Protection\s*error|Critical",
+    re.IGNORECASE,
+)
+_FAILOVER_CLEANUP_STATUS_RE = re.compile(
+    r"WaitOnUserToCleanUp|Action\s*needed",
+    re.IGNORECASE,
+)
 
 
 def _list_gitops_vm_names(kubeconfig: str) -> list[str] | None:
@@ -1247,14 +1256,15 @@ def _wait_for_failover_cleanup_release(
     timeout_ms: int = _FAILOVER_CLEANUP_TIMEOUT_MS,
     poll_interval_ms: int = 30_000,
 ) -> None:
-    """Drive the failover out of WaitOnUserToCleanUp before waiting for target VMs.
+    """Drive the failover out of WaitOnUserToCleanUp before the terminal UI wait.
 
-    ``wait_for_failover_complete_state()`` passes as soon as the UI reads
-    ``FailedOver``, but Ramen can still be parked in ``WaitOnUserToCleanUp``
-    until the workload on the failed-over-from spoke is gone ("Secondary
-    transition failed as PVC is potentially in use by a pod"). Without this loop
-    the test blocks in the 30-minute target-VM wait and never runs cleanup
-    again -- the failover deadlock.
+    Call this immediately after the failover is initiated (right after
+    ``FailingOver``): Ramen can go from ``FailingOver`` straight to
+    ``WaitOnUserToCleanUp`` without the UI ever rendering ``FailedOver``, so a
+    terminal-status wait placed first would burn its whole timeout and never
+    reach the cleanup ("Secondary transition failed as PVC is potentially in
+    use by a pod"). The terminal wait runs afterwards and tolerates a brief
+    re-entry into that state while the target VRG takes its first snapshot.
 
     Runs the non-primary cleanup exactly once, the first time the DRPC reports
     the cleanup state, then returns as soon as the progression leaves that
@@ -1358,6 +1368,96 @@ def _wait_for_failover_cleanup_release(
         f"{timeout_ms // 1000}s. progression={backend.get('progression')!r} "
         f"dr_status={state['status']!r} cluster={state['cluster']!r} "
         f"source_vms={_list_gitops_vm_names(non_primary_kubeconfig)}. "
+        "Check the DRPC Protected message and the non-primary cleanup output."
+    )
+
+
+def _wait_for_failover_terminal_status(
+    drpc_page: DRPCPage,
+    drpc_name: str,
+    *,
+    expected_cluster: str = "ocp-secondary",
+    timeout_ms: int = 900_000,
+    poll_interval_ms: int = 15_000,
+    cleanup_grace_seconds: float = 60.0,
+) -> None:
+    """Wait for the terminal post-failover UI status, tolerating VRG settling.
+
+    After the non-primary cleanup Ramen can briefly report
+    ``WaitOnUserToCleanUp`` again (or the target VRG can stay in
+    ``Replicating`` for one 5-minute snapshot cycle). Those are transitional,
+    not failures: keep polling instead of tripping on the first unexpected
+    label. If Ramen asks for source cleanup again, drive one additional
+    cleanup pass -- the initial pass was already run by
+    ``_wait_for_failover_cleanup_release`` before this wait.
+    """
+    deadline = time.monotonic() + (timeout_ms / 1000)
+    cleanup_runs = 0
+    # Give the initial cleanup pass (run by _wait_for_failover_cleanup_release)
+    # time to settle before considering a second one.
+    last_cleanup_at = time.monotonic()
+    last_reported: tuple[str, str, str] | None = None
+
+    while time.monotonic() < deadline:
+        try:
+            state = drpc_page.get_drpc_state(drpc_name)
+        except Exception as exc:  # noqa: BLE001 - table can reload mid-failover
+            print(f"  [failover-terminal] DRPC row read failed ({exc}); retrying")
+            drpc_page.page.wait_for_timeout(poll_interval_ms)
+            continue
+        status = state["status"].strip()
+        cluster = state["cluster"].strip()
+        backend = _get_drpc_protected_condition()
+        progression = (backend.get("progression") or backend.get("phase") or "").strip()
+        progression_lower = progression.lower()
+
+        report = (status, cluster, progression)
+        if report != last_reported:
+            remaining = max(0, int(deadline - time.monotonic()))
+            print(
+                f"  [failover-terminal] status={status!r} cluster={cluster!r} "
+                f"progression={progression!r} remaining={remaining}s"
+            )
+            last_reported = report
+
+        if cluster == expected_cluster and _FAILOVER_TERMINAL_STATUS_RE.search(status):
+            return
+
+        needs_cleanup = (
+            _FAILOVER_CLEANUP_STATUS_RE.search(status) is not None
+            or progression_lower
+            in {"waitonusertocleanup", "cleaningup", "waitforusertocleanup"}
+            or drpc_page.is_protection_error_status(status)
+        )
+        if (
+            needs_cleanup
+            and cleanup_runs == 0
+            and (time.monotonic() - last_cleanup_at) > cleanup_grace_seconds
+        ):
+            print(
+                "  [failover-terminal] Ramen is still asking for non-primary "
+                "cleanup — running it once more"
+            )
+            _run_cleanup_non_primary_cluster(skip_pvcs=True)
+            cleanup_runs += 1
+            last_cleanup_at = time.monotonic()
+
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            break
+        drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
+
+    try:
+        state = drpc_page.get_drpc_state(drpc_name)
+    except Exception:  # noqa: BLE001 - already failing; report best-effort state
+        state = {"status": "(unreadable)", "cluster": "(unreadable)"}
+    backend = _get_drpc_protected_condition()
+    pytest.fail(
+        f"DRPC '{drpc_name}' did not reach a terminal failover status on "
+        f"'{expected_cluster}' within {timeout_ms // 1000}s: "
+        f"status={state['status']!r} cluster={state['cluster']!r} "
+        f"progression={(backend.get('progression') or backend.get('phase'))!r} "
+        f"source_vms={_list_gitops_vm_names(PRIMARY_KUBECONFIG)}. "
         "Check the DRPC Protected message and the non-primary cleanup output."
     )
 
@@ -1551,15 +1651,19 @@ def _run_force_full_sanity_dr_flow(
         except AssertionError:
             pass
 
-        drpc_page.wait_for_failover_complete_state(
-            drpc_name,
-            expected_cluster="ocp-secondary",
-            timeout_ms=900_000,
-        )
+        # Ramen can go FailingOver -> WaitOnUserToCleanUp without the UI ever
+        # showing FailedOver. Drive the non-primary cleanup first; the terminal
+        # wait below tolerates the VRG settle window after it.
         _wait_for_failover_cleanup_release(
             drpc_page,
             drpc_name,
             non_primary_kubeconfig=PRIMARY_KUBECONFIG,
+        )
+        _wait_for_failover_terminal_status(
+            drpc_page,
+            drpc_name,
+            expected_cluster="ocp-secondary",
+            timeout_ms=900_000,
         )
         # RTO ends when all VMs are Running with SSH services on the secondary,
         # confirmed by both the Kubernetes API signal and an in-cluster TCP probe.
@@ -2048,15 +2152,18 @@ class TestUiSanity:
 
             if run_failover_phase:
                 # --- Wait for failover completion + healthy (up to 15 minutes) ---
-                drpc_page.wait_for_failover_complete_state(
-                    "gitops-vm-protection",
-                    expected_cluster="ocp-secondary",
-                    timeout_ms=900_000,
-                )
+                # Drive cleanup before waiting for a terminal UI status: Ramen
+                # can skip the FailedOver label and park in WaitOnUserToCleanUp.
                 _wait_for_failover_cleanup_release(
                     drpc_page,
                     "gitops-vm-protection",
                     non_primary_kubeconfig=PRIMARY_KUBECONFIG,
+                )
+                _wait_for_failover_terminal_status(
+                    drpc_page,
+                    "gitops-vm-protection",
+                    expected_cluster="ocp-secondary",
+                    timeout_ms=900_000,
                 )
                 # RTO ends when all VMs are Running with SSH services on the secondary,
                 # confirmed by both the K8s API signal and an in-cluster TCP probe.

@@ -126,6 +126,11 @@ cp install-config-examples/ocp-secondary/install-config.yaml.bak.example ~/git/o
 
 Do **not** commit real `pullSecret` or `sshKey` values.
 
+The three configs must use **mutually non-overlapping** `networking.clusterNetwork`
+(pod) and `networking.serviceNetwork` CIDRs. BYOC/regional-DR validation rejects
+overlaps after install, and these CIDRs cannot be changed on a running cluster, so
+`scripts/redeploy.sh` preflights the three `.bak` files and fails before installing.
+
 ## Secrets policy
 
 Do not commit secrets to this repository.
