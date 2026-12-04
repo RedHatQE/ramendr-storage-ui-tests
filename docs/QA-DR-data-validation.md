@@ -125,6 +125,28 @@ It also clears unmanaged leftovers — `additionalPvcDisks` PVCs that no
 DataVolume/VirtualMachine owns, no pod mounts and no VGR/Ramen/CDI finalizer
 protects — which can otherwise hold `WaitOnUserToCleanUp`.
 
+### Ramen #2370: demoted VRG stuck at DataReady=False (full-wipe fallback)
+
+After the workload (VMs/VMIs) is gone, the failed-over-from VRG can still stay
+`state=Unknown` with `DataReady=False` (“All PVCs of the VolumeReplicationGroup are not
+ready”), `protectedPVCs` empty, and `pvccount` stale. Ramen then returns
+`Requeue:false` and the hub waits forever for `state=Secondary`, so the DRPC remains in
+`WaitOnUserToCleanUp`. This matches RamenDR/ramen#2370 and cannot be fixed by the
+storage-preserving `--skip-pvcs` cleanup, which deliberately keeps the DataVolumes/PVCs
+that trigger the state.
+
+The sanity failover wait detects this signature (workload gone, VRG `Unknown`,
+`DataReady=False`, no tracked PVCs) and, after
+`RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS` (default 300), runs one **full-wipe**
+cleanup on the failed-over-from spoke (`cleanup-gitops-vms-non-primary.sh --force
+--yes`, i.e. DataVolumes + all PVCs + orphan PVs). The VRG then transitions to
+`Secondary`, the hub sets `PeerReady=True`, and the DRPC progresses to `Completed`.
+
+This workaround deletes the demoted replicas on the old primary, so a later relocate
+back will not promote that data. Disable it with
+`RAMENDR_SANITY_FULL_WIPE_ON_STUCK_VRG=0` if preserving those replicas is required
+(the test may then stall in `WaitOnUserToCleanUp` until Ramen #2370 is fixed).
+
 ### PVCs left on the failed-over-from cluster (ODF known issue)
 
 Some PVCs can remain on the primary cluster after a failover and block the next DR

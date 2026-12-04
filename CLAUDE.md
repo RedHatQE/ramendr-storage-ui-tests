@@ -21,7 +21,7 @@ The entrypoint is `scripts/redeploy.sh`.
 **Upstream pinning (single fork, all variants):**
 
 - Local checkout and default pin: `elsapassaro/ramendr-starter-kit` branch `odf-4.22.13-rc` at
-  `265e1932d77c473955ab843d65c69a9fde200ea6` (upstream v1.3 + QE odf overrides). Override with
+  `90f8e91de01cd6f0c90973ebcf255ab1555585ce` (upstream v1.3 + QE odf overrides). Override with
   `UPSTREAM_REPO` / `UPSTREAM_REF` / `UPSTREAM_BRANCH`.
 - `redeploy.sh` patches `main.variant` and sets `byoc: true` in the local checkout. Preview RHDR
   (`rhdr-catalog`, `rhdr-multicluster-operator`, GitOps `extraObjects` IDMS) is already committed

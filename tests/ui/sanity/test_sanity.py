@@ -951,6 +951,13 @@ _FAILOVER_CLEANUP_STATUS_RE = re.compile(
     r"WaitOnUserToCleanUp|Action\s*needed",
     re.IGNORECASE,
 )
+_DRPC_NAMESPACE = "openshift-dr-ops"
+# Ramen #2370 workaround: when the demoted VRG stays Unknown/DataReady=False
+# after the workload is gone, the only path that unblocks the DRPC is deleting
+# the leftover DataVolumes/PVCs on the failed-over-from spoke. Enabled by
+# default because without it the sanity test waits until timeout; set to 0 to
+# keep the non-destructive cleanup only (and accept the possible stall).
+_FULL_WIPE_ON_STUCK_VRG = os.getenv("RAMENDR_SANITY_FULL_WIPE_ON_STUCK_VRG", "1") != "0"
 
 
 def _list_gitops_vm_names(kubeconfig: str) -> list[str] | None:
@@ -1141,6 +1148,85 @@ def _gitops_workload_gone(kubeconfig: str) -> bool:
     return _count_virt_launcher_pods(kubeconfig) == 0
 
 
+def _non_primary_vrg_demotion_stuck(kubeconfig: str, drpc_name: str) -> bool:
+    """Detect the Ramen demotion bug (RamenDR/ramen#2370).
+
+    After the workload is gone, the demoted VRG can stay ``state=Unknown`` with
+    ``DataReady=False`` ("All PVCs ... not ready"), ``protectedPVCs`` empty, and
+    never requeue. The hub then waits forever for ``state=Secondary`` and the
+    DRPC stays in ``WaitOnUserToCleanUp``.
+
+    Requires no VMs/virt-launcher pods so this never triggers while the claims
+    are still in use. Any read failure returns False (unknown state).
+    """
+    if not _gitops_workload_gone(kubeconfig):
+        return False
+
+    env = os.environ.copy()
+    env["KUBECONFIG"] = kubeconfig
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "oc",
+                "get",
+                "vrg",
+                drpc_name,
+                "-n",
+                _DRPC_NAMESPACE,
+                "-o",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env=env,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if result.returncode != 0:
+        return False
+    try:
+        vrg = json.loads(result.stdout)
+    except ValueError:
+        return False
+
+    status = vrg.get("status") or {}
+    if (status.get("state") or "").strip().lower() != "unknown":
+        return False
+    conditions = {c.get("type"): c for c in status.get("conditions") or []}
+    ready = conditions.get("DataReady") or {}
+    if ready.get("status") == "True":
+        return False
+    message = (ready.get("message") or "").lower()
+    if "not ready" not in message and "all pvcs" not in message:
+        return False
+    if status.get("protectedPVCs"):
+        return False
+    return True
+
+
+def _try_full_wipe_for_stuck_vrg(kubeconfig: str, drpc_name: str) -> bool:
+    """Apply the Ramen #2370 workaround: full-wipe the failed-over-from spoke.
+
+    This deletes DataVolumes/PVCs/PVs (the demoted replicas) so the VRG can
+    transition to Secondary and the hub can set PeerReady=True. It is
+    destructive to the old primary's replicas; callers must have already run
+    the storage-preserving cleanup and confirmed the workload is gone.
+    """
+    if not _FULL_WIPE_ON_STUCK_VRG:
+        return False
+    if not _non_primary_vrg_demotion_stuck(kubeconfig, drpc_name):
+        return False
+    print(
+        "  Ramen VRG demotion is stuck (state=Unknown, DataReady=False, "
+        "no tracked PVCs). Applying the full-wipe workaround: deleting leftover "
+        "DataVolumes/PVCs on the failed-over-from spoke (Ramen #2370)."
+    )
+    _run_cleanup_non_primary_cluster(skip_pvcs=False)
+    return True
+
+
 def _list_stuck_pvcs_on_non_primary() -> list[str] | None:
     """Ask the cleanup script which claims it classifies as stuck (read-only).
 
@@ -1324,7 +1410,9 @@ def _wait_for_failover_cleanup_release(
             and (time.monotonic() - first_cleanup_at) >= _STUCK_PVC_NO_PROGRESS_SECONDS
         ):
             elapsed = time.monotonic() - first_cleanup_at
-            if _drpc_blocker_is_kube_objects(backend):
+            if _try_full_wipe_for_stuck_vrg(non_primary_kubeconfig, drpc_name):
+                escalated = True
+            elif _drpc_blocker_is_kube_objects(backend):
                 print(
                     f"  Still {progression!r} after {elapsed:.0f}s — the blocker is "
                     "kube-object protection on the target, not source PVCs; "
@@ -1438,7 +1526,10 @@ def _wait_for_failover_terminal_status(
                 "  [failover-terminal] Ramen is still asking for non-primary "
                 "cleanup — running it once more"
             )
-            _run_cleanup_non_primary_cluster(skip_pvcs=True)
+            if not _try_full_wipe_for_stuck_vrg(
+                _non_primary_kubeconfig_for(expected_cluster), drpc_name
+            ):
+                _run_cleanup_non_primary_cluster(skip_pvcs=True)
             cleanup_runs += 1
             last_cleanup_at = time.monotonic()
 
@@ -1489,6 +1580,8 @@ def _wait_for_drpc_healthy_with_recovery(
     poll_interval_ms = 30_000
     deadline = time.monotonic() + (timeout_ms / 1000)
     last_cleanup_at = 0.0
+    cleanup_started_at: float | None = None
+    full_wipe_attempted = False
     stuck_fallback = None
     if allow_stuck_pvc_cleanup and _STUCK_PVC_FALLBACK_ENABLED:
         stuck_fallback = _StuckPvcFallback(
@@ -1541,10 +1634,26 @@ def _wait_for_drpc_healthy_with_recovery(
             "protection error",
         } or drpc_page.is_protection_error_status(status)
 
-        if needs_cleanup and (time.monotonic() - last_cleanup_at) > 60:
-            print(f"DR status {status!r} on {cluster!r} — running non-primary cleanup")
-            _run_cleanup_non_primary_cluster(skip_pvcs=cleanup_skip_pvcs)
-            last_cleanup_at = time.monotonic()
+        if needs_cleanup:
+            now = time.monotonic()
+            if cleanup_started_at is None:
+                cleanup_started_at = now
+            elif (
+                cleanup_skip_pvcs
+                and not full_wipe_attempted
+                and (now - cleanup_started_at) >= _STUCK_PVC_NO_PROGRESS_SECONDS
+            ):
+                if _try_full_wipe_for_stuck_vrg(
+                    _non_primary_kubeconfig_for(expected_cluster), drpc_name
+                ):
+                    full_wipe_attempted = True
+                    last_cleanup_at = now
+            if (now - last_cleanup_at) > 60:
+                print(
+                    f"DR status {status!r} on {cluster!r} — running non-primary cleanup"
+                )
+                _run_cleanup_non_primary_cluster(skip_pvcs=cleanup_skip_pvcs)
+                last_cleanup_at = now
 
         if stuck_fallback is not None:
             backend = _get_drpc_protected_condition()
