@@ -1051,6 +1051,8 @@ def _wait_for_relocate_secondary_cleared(
     """
     deadline = time.monotonic() + (timeout_ms / 1000)
     last_cleanup_at = 0.0
+    cleanup_waiting_since: float | None = None
+    full_wipe_done = False
 
     while time.monotonic() < deadline:
         if _is_relocate_truly_done(drpc_page, drpc_name):
@@ -1085,6 +1087,23 @@ def _wait_for_relocate_secondary_cleared(
                 )
                 _run_cleanup_non_primary_cluster(skip_pvcs=True)
                 last_cleanup_at = time.monotonic()
+
+        # Workload already gone but Ramen still waits: the PVCs/DVs kept by the
+        # storage-preserving cleanup are what it is waiting on. Escalate once.
+        if (
+            secondary_vms is not None
+            and not secondary_vms
+            and not full_wipe_done
+            and _relocate_needs_user_cleanup(drpc_page, status)
+        ):
+            if cleanup_waiting_since is None:
+                cleanup_waiting_since = time.monotonic()
+            elif (
+                time.monotonic() - cleanup_waiting_since
+            ) >= _STUCK_PVC_NO_PROGRESS_SECONDS:
+                full_wipe_done = _full_wipe_if_workload_gone(SECONDARY_KUBECONFIG)
+        else:
+            cleanup_waiting_since = None
 
         remaining_ms = int((deadline - time.monotonic()) * 1000)
         if remaining_ms <= 0:
@@ -1192,7 +1211,8 @@ def _non_primary_vrg_demotion_stuck(kubeconfig: str, drpc_name: str) -> bool:
         return False
 
     status = vrg.get("status") or {}
-    if (status.get("state") or "").strip().lower() != "unknown":
+    vrg_state = (status.get("state") or "").strip().lower()
+    if vrg_state not in {"unknown", "secondary"}:
         return False
     conditions = {c.get("type"): c for c in status.get("conditions") or []}
     ready = conditions.get("DataReady") or {}
@@ -1201,8 +1221,36 @@ def _non_primary_vrg_demotion_stuck(kubeconfig: str, drpc_name: str) -> bool:
     message = (ready.get("message") or "").lower()
     if "not ready" not in message and "all pvcs" not in message:
         return False
-    if status.get("protectedPVCs"):
+    # state=Unknown is the original #2370 signature and also requires that no
+    # PVCs are tracked. A VRG reporting state=Secondary with DataReady=False
+    # ("All PVCs not ready") after the workload is gone is the same stall seen
+    # on 4.22.13-2: the old primary keeps its PVCs/DVs, never creates its
+    # VolumeReplication, and the DRPC stays WaitOnUserToCleanUp. For discovered
+    # apps Ramen expects the user to delete the PVCs with the workload, so the
+    # full wipe is the correct cleanup there (confirmed by Ramen/QE).
+    if vrg_state == "unknown" and status.get("protectedPVCs"):
         return False
+    return True
+
+
+def _full_wipe_if_workload_gone(kubeconfig: str) -> bool:
+    """Delete the leftover DataVolumes/PVCs once the workload is gone.
+
+    For discovered apps Ramen leaves ``WaitOnUserToCleanUp`` only after the user
+    has removed the workload *and* its PVCs from the cluster being cleaned up
+    (confirmed by Ramen/QE on DFBUGS-13393). The storage-preserving cleanup keeps
+    the PVCs, so when the DRPC is still waiting after it ran and no VMs or
+    virt-launcher pods remain, do the full cleanup. Returns False without
+    touching anything while the workload is still present or unknown.
+    """
+    if not _gitops_workload_gone(kubeconfig):
+        return False
+    print(
+        "  Workload is gone but Ramen is still waiting for cleanup: deleting the "
+        "leftover DataVolumes/PVCs on the old primary (discovered-app cleanup "
+        "removes the PVCs along with the workload)."
+    )
+    _run_cleanup_non_primary_cluster(skip_pvcs=False)
     return True
 
 
@@ -1418,6 +1466,8 @@ def _wait_for_failover_cleanup_release(
                     "kube-object protection on the target, not source PVCs; "
                     "not escalating"
                 )
+                escalated = True
+            elif _full_wipe_if_workload_gone(non_primary_kubeconfig):
                 escalated = True
             else:
                 stuck_pvcs = _list_stuck_pvcs_on_non_primary()
