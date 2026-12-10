@@ -11,9 +11,15 @@
 DEFAULT_PATTERN_VARIANT=odf
 PATTERN_VARIANTS="odf drpartner-s4 drpartner-minimal"
 
-: "${UPSTREAM_REPO:=https://github.com/elsapassaro/ramendr-starter-kit}"
-: "${UPSTREAM_REF:=254260328e7e7ec661504b6c540cb02d956d534e}"
-: "${UPSTREAM_BRANCH:=ocp-4.22-rhdr-ramen}"
+# DRPolicy names produced by the fork's regional-dr chart. The VM policy
+# must match the DRPC spec.drPolicyRef; both are overridable for a fork that
+# pins different RPO names.
+: "${RAMENDR_VM_DRPOLICY:=5m-vm}"
+: "${RAMENDR_NOVM_DRPOLICY:=5m-novm}"
+
+: "${UPSTREAM_REPO:=https://github.com/elsapassaro/ramendr-starter-kit.git}"
+: "${UPSTREAM_REF:=cf618b01ab203c5240a570848a452ea43f149464}"
+: "${UPSTREAM_BRANCH:=odf-4.22.13-rc}"
 
 _pv_log() {
   if [[ $(type -t log) == function ]]; then
@@ -50,6 +56,7 @@ resolve_pattern_variant() {
       ;;
   esac
   export PATTERN_VARIANT UPSTREAM_REPO UPSTREAM_REF UPSTREAM_BRANCH
+  export RAMENDR_VM_DRPOLICY RAMENDR_NOVM_DRPOLICY
 }
 
 pattern_variant_is_partner() {

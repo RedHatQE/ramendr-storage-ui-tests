@@ -9,8 +9,8 @@ set -euo pipefail
 #
 # This script is based on the deployment flow currently used in the forked
 # starter kit's `redeploy.sh`, but it decouples upstream content by cloning:
-#   https://github.com/validatedpatterns/ramendr-starter-kit
-# at a pinned tag and applying overrides from this repository.
+#   https://github.com/elsapassaro/ramendr-starter-kit.git
+# at a pinned commit on odf-4.22.13-rc and applying overrides from this repository.
 #
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -143,6 +143,70 @@ export_hub_kube_auth() {
     install -m 600 "$kc" "$kube_dir/config"
     set_private_permissions "$kube_dir/config" || return 1
   fi
+}
+
+# BYOC (regional DR) requires hub/primary/secondary pod and service networks to
+# be mutually non-overlapping; validate_byoc.yml only checks this AFTER all three
+# clusters are installed, which wastes ~25 min and forces reinstalls because
+# clusterNetwork/serviceNetwork are immutable. Fail fast on the .bak configs.
+validate_install_config_networks() {
+  local out rc=0
+  out=$(python3 - "$HUB_INSTALL_DIR" "$PRIMARY_INSTALL_DIR" "$SECONDARY_INSTALL_DIR" <<'PY'
+import ipaddress
+import os
+import sys
+
+import yaml
+
+labels = ["hub", "primary", "secondary"]
+nets = {}
+for label, install_dir in zip(labels, sys.argv[1:4]):
+    path = os.path.join(install_dir, "install-config.yaml.bak")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh) or {}
+    except Exception as exc:  # noqa: BLE001 - report any parse/IO failure verbatim
+        print(f"cannot parse {path}: {exc}")
+        sys.exit(2)
+    networking = cfg.get("networking") or {}
+    cluster = [
+        ipaddress.ip_network(str(entry["cidr"]), strict=False)
+        for entry in (networking.get("clusterNetwork") or [])
+        if isinstance(entry, dict) and entry.get("cidr")
+    ]
+    service = []
+    for entry in networking.get("serviceNetwork") or []:
+        cidr = entry.get("cidr") if isinstance(entry, dict) else entry
+        if cidr:
+            service.append(ipaddress.ip_network(str(cidr), strict=False))
+    nets[label] = {"clusterNetwork": cluster, "serviceNetwork": service}
+
+problems = []
+for i, left in enumerate(labels):
+    for right in labels[i + 1:]:
+        for kind in ("clusterNetwork", "serviceNetwork"):
+            for a in nets[left][kind]:
+                for b in nets[right][kind]:
+                    if a.overlaps(b):
+                        problems.append(f"{left} {kind} {a} overlaps {right} {kind} {b}")
+
+if problems:
+    print("\n".join(problems))
+    sys.exit(1)
+PY
+) || rc=$?
+  if [[ $rc -eq 1 ]]; then
+    err "install-config backups have overlapping BYOC networks (upstream validate_byoc would fail after install):"
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && err "  $line"
+    done <<<"$out"
+    err "Fix clusterNetwork/serviceNetwork in the affected install-config.yaml.bak files and reinstall those clusters (pod/service CIDRs are immutable)."
+    return 1
+  elif [[ $rc -ne 0 ]]; then
+    err "Cannot validate install-config backups: $out"
+    return 1
+  fi
+  log "install-config networks are BYOC-safe (hub/primary/secondary pod and service CIDRs do not overlap)."
 }
 
 # Profiles:
@@ -342,6 +406,9 @@ PY
         missing=1
       fi
     done
+    if [[ $missing -eq 0 ]] && ! validate_install_config_networks; then
+      missing=1
+    fi
   fi
 
   if [[ "$profile" == "install-byoc" ]]; then
@@ -534,7 +601,7 @@ retire_previous_clustergroup_apps() {
 }
 
 # QE fork + v1.3 odf / S4 BOM names. Never delete unlisted DR objects.
-_STARTER_KIT_DRPOLICY_NAMES="2m-vm 2m-novm 2m-drpolicy"
+_STARTER_KIT_DRPOLICY_NAMES="${RAMENDR_VM_DRPOLICY:-5m-vm} ${RAMENDR_NOVM_DRPOLICY:-5m-novm}"
 _STARTER_KIT_DRPC_NAMES="gitops-vm-protection"
 
 _name_in_list() {
@@ -616,10 +683,6 @@ cleanup_variant_leftovers() {
       # shellcheck disable=SC2086
       _delete_starter_kit_cluster_crs drcluster ${SPOKE_CLUSTERS:-ocp-primary ocp-secondary}
       oc delete namespace vp-s4-storage --wait=false &>/dev/null || true
-      ;;
-    odf)
-      log "Removing leftover DRPolicy 2m-drpolicy (odf uses 2m-vm / 2m-novm)..."
-      oc delete drpolicy 2m-drpolicy --wait=false &>/dev/null || true
       ;;
     *)
       return 0
@@ -1477,7 +1540,7 @@ case "${1:-}" in
     echo " UPSTREAM_REF            Upstream git ref / commit SHA (default: $UPSTREAM_REF)"
     echo " UPSTREAM_BRANCH         Local branch name to create at UPSTREAM_REF (default: $UPSTREAM_BRANCH)"
     echo " PATTERN_VARIANT         Install variant: odf (default) | drpartner-s4 | drpartner-minimal"
-    echo "                         All variants use elsapassaro fork ocp-4.22-rhdr-ramen @ ${UPSTREAM_REF}"
+    echo "                         All variants use elsapassaro fork ${UPSTREAM_BRANCH} @ ${UPSTREAM_REF}"
     echo "                         Preview RHDR (rhdr-catalog) is committed in the fork; partner BOMs differ in variants/<name>/."
     echo ""
     echo "Environment variables:"
