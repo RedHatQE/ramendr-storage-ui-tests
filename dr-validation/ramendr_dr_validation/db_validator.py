@@ -227,10 +227,24 @@ def compare_cross_disk_coherence(before: dict, after: dict) -> list[str]:
     return inconsistencies
 
 
+# TPC-C tables whose row count legitimately goes down while the workload runs.
+# The Delivery transaction deletes processed rows from new_order, so a lower
+# count after DR is normal as long as orders/order_line/history keep growing
+# (seen on 4.22.13-2: new_order 9408 -> 8693 while orders grew 2.7x).
+_TPCC_NON_MONOTONIC_TABLES = frozenset({"new_order"})
+
+
 def compare_tpcc_counts(before: dict[str, int], after: dict[str, int]) -> list[str]:
-    """Return human-readable errors when any TPC-C table row count decreases."""
+    """Return human-readable errors when a grow-only TPC-C table loses rows.
+
+    ``new_order`` is excluded: TPC-C Delivery transactions delete from it, so it
+    shrinks during normal operation. Loss of committed data still shows up in the
+    other tables, which only ever grow.
+    """
     regressions: list[str] = []
     for table, before_count in sorted(before.items()):
+        if table in _TPCC_NON_MONOTONIC_TABLES:
+            continue
         after_count = after.get(table)
         if after_count is None:
             regressions.append(f"{table}: missing after DR (had {before_count} rows)")
