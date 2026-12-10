@@ -64,13 +64,13 @@ tpcc_table_exists() {
 }
 
 # Same min>0 thresholds as ramendr_dr_validation.tpcc_schema.TPCC_MIN_ROW_COUNTS.
-# Tables exist (and warehouse has a row) after CREATING TPCC TABLES / Loading
-# Warehouse — before customer/stock finish. Stopping autopilot on that race
-# leaves customer=0 and fails schema-only status.
+# These counts can pass while HammerDB is still loading orders. The five
+# transaction procedures are created after order loading and index creation;
+# require them too before accepting an existing schema or stopping a build.
 # Zero-min tables (orders/order_line/new_order/history) must still exist:
 # COUNT(*) returns 0 for a missing table, which would skip rebuild.
 tpcc_schema_populated() {
-  local table warehouse district customer stock item
+  local table warehouse district customer stock item procedures
   for table in warehouse district customer stock item orders order_line new_order history; do
     tpcc_table_exists "$table" || return 1
   done
@@ -84,6 +84,10 @@ tpcc_schema_populated() {
   [[ "${customer:-0}" -ge 3000 ]] || return 1
   [[ "${stock:-0}" -ge 100000 ]] || return 1
   [[ "${item:-0}" -ge 100000 ]] || return 1
+  procedures="$(sudo -u postgres "$PSQL" -d "$PG_DATABASE" -Atqc \
+    "SELECT COUNT(DISTINCT p.proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind='p' AND p.proname IN ('neword','payment','delivery','ostat','slev');" \
+    2>/dev/null || echo 0)"
+  [[ "${procedures:-0}" -eq 5 ]] || return 1
 }
 
 tpcc_schema_count_summary() {
@@ -470,14 +474,16 @@ if ! tpcc_schema_populated; then
   echo "Waiting for HammerDB TPC-C schema build to finish (up to 10 min)..."
   schema_ready=0
   for _ in $(seq 1 60); do
-    if tpcc_schema_populated; then
+    # Autopilot writes this marker only after hammerdbcli returns. Procedures
+    # alone can appear before the final statistics/commit work has finished.
+    if [[ -f "${DATA_ROOT}/hammerdb/schema-built" ]] && tpcc_schema_populated; then
       schema_ready=1
       break
     fi
     sleep 10
   done
   if [[ "$schema_ready" -ne 1 ]]; then
-    echo "ERROR: HammerDB TPC-C schema not populated ($(tpcc_schema_count_summary); need warehouse>=1 district>=10 customer>=3000 stock>=100000 item>=100000)"
+    echo "ERROR: HammerDB TPC-C schema build incomplete ($(tpcc_schema_count_summary); need warehouse>=1 district>=10 customer>=3000 stock>=100000 item>=100000, all five TPC-C procedures and schema-built marker)"
     sudo journalctl -u ramendr-dr-hammerdb.service --no-pager -n 40 || true
     stop_hammerdb_writer_units
     exit 1

@@ -282,20 +282,67 @@ def assert_hammerdb_snapshot_ready(
 
 
 def assert_all_hammerdb_snapshots_ready(
-    snapshot_dir: Path, *, max_age_sec: float | None = None
+    snapshot_dir: Path,
+    *,
+    previous_snapshot_dir: Path | None = None,
+    max_age_sec: float | None = None,
 ) -> None:
-    """Validate every edge-VM HammerDB snapshot under ``snapshot_dir``.
+    """Require existing readiness checks and TPC-C growth on every VM.
 
-    Iterates all ``*.db-snapshot.json`` files and applies the same per-VM checks as
-    ``assert_hammerdb_snapshot_ready`` (audit trail + ``TPCC_MIN_ROW_COUNTS``:
-    customer >= 3000, warehouse >= 1, item >= 100_000, etc.). Thresholds are
-    identical for PostgreSQL and SQL Server backends.
+    A fresh audit does not prove OLTP is working. Require two collections of
+    the same VM set, with every backend-specific transaction counter advancing.
     """
 
     def check(snapshot: dict) -> None:
         assert_hammerdb_snapshot_ready(snapshot, max_age_sec=max_age_sec)
 
     _assert_all_hammerdb_snapshots(snapshot_dir, check)
+    assert previous_snapshot_dir is not None, (
+        "TPC-C progress requires two snapshots; collect a second sample"
+    )
+    _assert_all_hammerdb_snapshots(previous_snapshot_dir, check)
+    previous = load_all_hammerdb_snapshots(previous_snapshot_dir)
+    current = load_all_hammerdb_snapshots(snapshot_dir)
+    assert current.keys() == previous.keys(), (
+        "TPC-C progress requires the same VM set in both snapshots: "
+        f"previous={sorted(previous)}, current={sorted(current)}"
+    )
+    failures: list[str] = []
+    for vm_name, snapshot in sorted(current.items()):
+        try:
+            assert_hammerdb_tpcc_advanced(previous[vm_name], snapshot)
+        except AssertionError as exc:
+            failures.append(f"{vm_name} ({snapshot.get('database_backend')}): {exc}")
+    assert not failures, "HammerDB TPC-C progress validation failed:\n" + "\n".join(
+        f"  - {item}" for item in failures
+    )
+
+
+def assert_hammerdb_tpcc_advanced(previous: dict, current: dict) -> None:
+    """Reject frozen, decreasing, missing or incomparable TPC-C counters."""
+    backend = current.get("database_backend")
+    counters = {
+        "postgres": ("orders", "history", "new_order", "order_line"),
+        "mssql": ("orders", "history"),
+    }
+    assert backend in counters, f"Unsupported database backend: {backend!r}"
+    assert previous.get("database_backend") == backend, "Database backend changed"
+    try:
+        before_time = _parse_utc(previous["collected_at_utc"])
+        after_time = _parse_utc(current["collected_at_utc"])
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise AssertionError(
+            "TPC-C progress needs valid collection timestamps"
+        ) from exc
+    assert after_time > before_time, "TPC-C progress needs a newer snapshot"
+    before = previous.get("tpcc") or {}
+    after = current.get("tpcc") or {}
+    failures = []
+    for counter in counters[backend]:
+        first, last = before.get(counter), after.get(counter)
+        if type(first) is not int or type(last) is not int or last <= first:
+            failures.append(f"{counter}: {first!r} -> {last!r} (must increase)")
+    assert not failures, "; ".join(failures)
 
 
 def assert_all_hammerdb_snapshots_schema_present(snapshot_dir: Path) -> None:
