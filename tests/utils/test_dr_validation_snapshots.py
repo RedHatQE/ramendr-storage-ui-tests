@@ -32,6 +32,7 @@ def _snapshot(
 ) -> dict:
     payload = {
         "database_backend": backend,
+        "collected_at_utc": "2026-01-01T00:00:00Z",
         "audit": {"records": [{"seq": 1, "committed_at": "2026-01-01T00:00:00Z"}]},
         "tpcc": tpcc if tpcc is not None else dict(_POPULATED_TPCC),
     }
@@ -95,7 +96,8 @@ def test_assert_all_hammerdb_snapshots_ready_validates_each_vm(
         encoding="utf-8",
     )
 
-    assert_all_hammerdb_snapshots_ready(tmp_path)
+    previous = _make_previous_sample(tmp_path)
+    assert_all_hammerdb_snapshots_ready(tmp_path, previous_snapshot_dir=previous)
 
 
 def test_assert_all_hammerdb_snapshots_ready_reports_per_vm_failures(
@@ -206,3 +208,118 @@ def test_assert_all_hammerdb_snapshots_schema_present(
     assert_all_hammerdb_snapshots_schema_present(tmp_path)
     with pytest.raises(AssertionError, match="workload not recording"):
         assert_all_hammerdb_snapshots_ready(tmp_path)
+
+
+def _make_previous_sample(snapshot_dir: Path) -> Path:
+    previous = snapshot_dir / "previous"
+    previous.mkdir()
+    for path in snapshot_dir.glob("*.db-snapshot.json"):
+        payload = json.loads(path.read_text())
+        (previous / path.name).write_text(json.dumps(payload))
+        payload["collected_at_utc"] = "2026-01-01T00:00:10Z"
+        for counter in ("orders", "history", "new_order", "order_line"):
+            payload["tpcc"][counter] += 1
+        path.write_text(json.dumps(payload))
+    return previous
+
+
+@pytest.fixture
+def progress_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    monkeypatch.setenv("DR_VALIDATION_HAMMERDB_VMS", "linux,windows")
+    for name, backend in (("linux", "postgres"), ("windows", "mssql")):
+        (tmp_path / f"{name}.db-snapshot.json").write_text(
+            json.dumps(_snapshot(backend=backend, storage=_DUAL_DISK_STORAGE))
+        )
+    return _make_previous_sample(tmp_path), tmp_path
+
+
+def _change_snapshot(directory: Path, name: str, change) -> None:
+    path = directory / f"{name}.db-snapshot.json"
+    payload = json.loads(path.read_text())
+    change(payload)
+    path.write_text(json.dumps(payload))
+
+
+def test_progress_accepts_both_backends(progress_pair: tuple[Path, Path]) -> None:
+    previous, current = progress_pair
+    assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
+
+
+@pytest.mark.parametrize(
+    "vm,counter",
+    [
+        ("linux", "orders"),
+        ("linux", "history"),
+        ("linux", "new_order"),
+        ("linux", "order_line"),
+        ("windows", "orders"),
+        ("windows", "history"),
+    ],
+)
+@pytest.mark.parametrize("delta", [0, -1])
+def test_progress_rejects_each_frozen_or_decreasing_counter(
+    progress_pair: tuple[Path, Path], vm: str, counter: str, delta: int
+) -> None:
+    previous, current = progress_pair
+    before = json.loads((previous / f"{vm}.db-snapshot.json").read_text())
+    _change_snapshot(
+        current,
+        vm,
+        lambda p: p["tpcc"].update({counter: before["tpcc"][counter] + delta}),
+    )
+    # Audit rows remain present and fresh; the other VM continues to grow.
+    with pytest.raises(AssertionError, match=rf"{vm} .*{counter}:"):
+        assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
+
+
+def test_progress_cannot_pass_with_only_one_sample(
+    progress_pair: tuple[Path, Path],
+) -> None:
+    _, current = progress_pair
+    with pytest.raises(AssertionError, match="requires two snapshots"):
+        assert_all_hammerdb_snapshots_ready(current)
+
+
+@pytest.mark.parametrize("value", [None, "2", True])
+def test_progress_rejects_missing_or_invalid_counters(
+    progress_pair: tuple[Path, Path], value
+) -> None:
+    previous, current = progress_pair
+    _change_snapshot(current, "linux", lambda p: p["tpcc"].update(new_order=value))
+    with pytest.raises(AssertionError, match="new_order"):
+        assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
+
+
+@pytest.mark.parametrize("stamp", [None, "invalid", "2026-01-01T00:00:00Z"])
+def test_progress_rejects_missing_invalid_or_repeated_timestamp(
+    progress_pair: tuple[Path, Path], stamp
+) -> None:
+    previous, current = progress_pair
+    _change_snapshot(current, "linux", lambda p: p.update(collected_at_utc=stamp))
+    with pytest.raises(AssertionError, match="timestamp|newer snapshot"):
+        assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
+
+
+def test_progress_rejects_changed_backend(progress_pair: tuple[Path, Path]) -> None:
+    previous, current = progress_pair
+    _change_snapshot(current, "linux", lambda p: p.update(database_backend="mssql"))
+    with pytest.raises(AssertionError, match="backend changed"):
+        assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
+
+
+def test_progress_rejects_replaced_vm(progress_pair: tuple[Path, Path]) -> None:
+    previous, current = progress_pair
+    (previous / "linux.db-snapshot.json").rename(previous / "other.db-snapshot.json")
+    with pytest.raises(AssertionError, match="same VM set"):
+        assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
+
+
+def test_progress_keeps_audit_freshness_check(progress_pair: tuple[Path, Path]) -> None:
+    previous, current = progress_pair
+    _change_snapshot(
+        current, "linux", lambda p: p.update(collected_at_utc="2026-01-01T01:00:00Z")
+    )
+    with pytest.raises(AssertionError, match="not fresh"):
+        assert_all_hammerdb_snapshots_ready(
+            current, previous_snapshot_dir=previous, max_age_sec=90
+        )
