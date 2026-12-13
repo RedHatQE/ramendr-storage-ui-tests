@@ -328,7 +328,8 @@ def test_fresh_run_reports_failover_pass_and_relocate_pass(monkeypatch):
     assert client.outcome_for_parent("VIRTDR-389") == "3"  # PASS
 
 
-def test_failover_cleanup_runs_before_terminal_status_wait(monkeypatch):
+@pytest.mark.parametrize("force_full", [False, True])
+def test_failover_cleanup_runs_before_terminal_status_wait(monkeypatch, force_full):
     """Regression: Ramen can skip FailedOver and park in WaitOnUserToCleanUp.
 
     The non-primary cleanup must be driven before the terminal UI wait, otherwise
@@ -340,6 +341,7 @@ def test_failover_cleanup_runs_before_terminal_status_wait(monkeypatch):
         initial_state=_HEALTHY_PRIMARY_FRESH,
         backend_phase="Deployed",
         client=client,
+        force_full=force_full,
     )
     _enable_jira_env(monkeypatch)
     order: list[str] = []

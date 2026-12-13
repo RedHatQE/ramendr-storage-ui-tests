@@ -36,8 +36,10 @@ row-count drops as data loss, and live TPC-C needs FK-consistent rows.
 
 A **PASS** means audit sequence continuity, no TPC-C row-count regression vs baseline
 on any supported platform (PostgreSQL or SQL Server),
-and RPO within the DRPolicy `schedulingInterval` (5 minutes for `5m-vm`;
-override with `DR_VALIDATION_MAX_RPO_SECONDS`).
+and RPO within the selected threshold: DRPolicy `schedulingInterval` when lookup
+succeeds, an explicit `DR_VALIDATION_MAX_RPO_SECONDS` override, or
+`DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` (default 300) when lookup fails.
+A PASS using the fallback does not establish compliance with the policy interval.
 
 | Path | Purpose |
 |------|---------|
@@ -146,6 +148,8 @@ Sequence gaps imply lost writes (RPO breach); the checker estimates an upper bou
 `gap * interval` seconds and fails when that estimate is greater than the DRPolicy
 `schedulingInterval` (read from `5m-vm`; default `300` seconds / 5 minutes).
 Set `DR_VALIDATION_MAX_RPO_SECONDS` only to override the policy-derived threshold.
+When policy lookup fails, `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` defaults to 300;
+a PASS against that fallback does not establish policy-interval compliance.
 
 ## Components
 
@@ -173,7 +177,8 @@ Set `DR_VALIDATION_MAX_RPO_SECONDS` only to override the policy-derived threshol
 | `DR_VALIDATION_STATUS_MAX_AGE_SEC` | `300` | Max audit age for `status-hammerdb.sh` freshness check (not used with `--schema-only`) |
 | `DR_VALIDATION_LOG_PATH` | `/var/lib/ramendr-dr-validation/timestamps.log` | Log on VM |
 | `DR_VALIDATION_INTERVAL` | `10.0` | Seconds between records |
-| `DR_VALIDATION_MAX_RPO_SECONDS` | DRPolicy `schedulingInterval` (`300` for `5m-vm`) | Fail check when estimated RPO (`max_seq_gap * interval`) exceeds this threshold |
+| `DR_VALIDATION_MAX_RPO_SECONDS` | DRPolicy `schedulingInterval` when available | Explicit RPO override; otherwise use policy lookup, then the fallback below. PASS against a fallback does not establish policy-interval compliance. |
+| `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` | `300` | RPO threshold when policy lookup fails and no explicit override is set; PASS only establishes compliance with this fallback. |
 | `RAMENDR_SANITY_MAX_RTO_SECONDS` | `1200` | UI sanity test: fail when measured failover/relocate RTO exceeds this limit |
 | `RAMENDR_SANITY_RTO_WARN_SECONDS` | `900` | UI sanity test: log a warning when RTO exceeds this threshold (still below hard limit) |
 | `DR_VALIDATION_SNAPSHOT_KEEP` | `1` | Auto-snapshot dirs to retain (latest only; `latest` symlink always points at current baseline) |

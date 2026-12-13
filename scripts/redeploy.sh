@@ -406,7 +406,7 @@ PY
         missing=1
       fi
     done
-    if [[ $missing -eq 0 ]] && ! validate_install_config_networks; then
+    if [[ "$profile" != "destroy" && $missing -eq 0 ]] && ! validate_install_config_networks; then
       missing=1
     fi
   fi

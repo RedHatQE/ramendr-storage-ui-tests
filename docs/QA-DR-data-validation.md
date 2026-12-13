@@ -143,9 +143,14 @@ cleanup on the failed-over-from spoke (`cleanup-gitops-vms-non-primary.sh --forc
 `Secondary`, the hub sets `PeerReady=True`, and the DRPC progresses to `Completed`.
 
 This workaround deletes the demoted replicas on the old primary, so a later relocate
-back will not promote that data. Disable it with
-`RAMENDR_SANITY_FULL_WIPE_ON_STUCK_VRG=0` if preserving those replicas is required
-(the test may then stall in `WaitOnUserToCleanUp` until Ramen #2370 is fixed).
+back will not promote that data. `RAMENDR_SANITY_PRESERVE_REPLICAS=1` disables all
+automatic full wipes in the failover/relocate waits and stuck-PVC deletion.
+The test may then stall rather than delete protected replicas.
+`RAMENDR_SANITY_FULL_WIPE_ON_STUCK_VRG=0` disables only the VRG-specific workaround;
+`RAMENDR_SANITY_STUCK_PVC_FALLBACK=0` disables only classified stuck-PVC deletion.
+Neither setting alone disables the generic workload-gone full-wipe path, so
+neither alone guarantees replica preservation. Normal `--skip-pvcs` cleanup
+continues to remove only unprotected unmanaged leftovers.
 
 ### PVCs left on the failed-over-from cluster (ODF known issue)
 

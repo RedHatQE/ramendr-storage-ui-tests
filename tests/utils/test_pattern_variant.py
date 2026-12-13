@@ -45,19 +45,49 @@ def test_drpartner_minimal_has_neither_s4_nor_odf(monkeypatch):
 def test_drpolicy_names_default_and_env_override(monkeypatch):
     import importlib
 
-    monkeypatch.delenv("RAMENDR_VM_DRPOLICY", raising=False)
-    monkeypatch.delenv("RAMENDR_NOVM_DRPOLICY", raising=False)
-    importlib.reload(pv)
-    assert pv.vm_drpolicy_name() == "5m-vm"
-    assert pv.novm_drpolicy_name() == "5m-novm"
+    try:
+        with monkeypatch.context() as env:
+            env.delenv("RAMENDR_VM_DRPOLICY", raising=False)
+            env.delenv("RAMENDR_NOVM_DRPOLICY", raising=False)
+            importlib.reload(pv)
+            assert pv.vm_drpolicy_name() == "5m-vm"
+            assert pv.novm_drpolicy_name() == "5m-novm"
 
-    monkeypatch.setenv("RAMENDR_VM_DRPOLICY", "10m-vm")
-    monkeypatch.setenv("RAMENDR_NOVM_DRPOLICY", "10m-novm")
-    importlib.reload(pv)
-    assert pv.vm_drpolicy_name() == "10m-vm"
-    assert pv.novm_drpolicy_name() == "10m-novm"
+            env.setenv("RAMENDR_VM_DRPOLICY", "10m-vm")
+            env.setenv("RAMENDR_NOVM_DRPOLICY", "10m-novm")
+            importlib.reload(pv)
+            assert pv.vm_drpolicy_name() == "10m-vm"
+            assert pv.novm_drpolicy_name() == "10m-novm"
+    finally:
+        # The context restores the original environment before module reload,
+        # including when an assertion above fails.
+        importlib.reload(pv)
 
-    # Leave the shared module on the committed defaults for later tests.
-    monkeypatch.delenv("RAMENDR_VM_DRPOLICY", raising=False)
-    monkeypatch.delenv("RAMENDR_NOVM_DRPOLICY", raising=False)
-    importlib.reload(pv)
+
+def test_policy_test_restores_overrides_even_on_assertion_failure(monkeypatch):
+    import importlib
+
+    import pytest
+
+    original_reload = importlib.reload
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("RAMENDR_VM_DRPOLICY", "17m-vm")
+            env.setenv("RAMENDR_NOVM_DRPOLICY", "19m-novm")
+            original_reload(pv)
+            calls = []
+
+            def reload_with_failure(module):
+                calls.append(module)
+                result = original_reload(module)
+                if len(calls) == 2:
+                    raise AssertionError("simulated assertion failure")
+                return result
+
+            env.setattr(importlib, "reload", reload_with_failure)
+            with pytest.raises(AssertionError, match="simulated assertion failure"):
+                test_drpolicy_names_default_and_env_override(monkeypatch)
+            assert pv.vm_drpolicy_name() == "17m-vm"
+            assert pv.novm_drpolicy_name() == "19m-novm"
+    finally:
+        original_reload(pv)

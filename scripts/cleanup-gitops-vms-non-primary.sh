@@ -121,6 +121,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$CLEANUP_STUCK_PVCS" -eq 1 && "$SKIP_PVCS" -ne 1 ]]; then
+  echo "Error: --cleanup-stuck-pvcs requires --skip-pvcs" >&2
+  exit 1
+fi
+
 # shellcheck source=lib/drpc-guards.sh
 source "${REPO_ROOT}/scripts/lib/drpc-guards.sh"
 
@@ -705,16 +710,20 @@ delete_named_pvcs() {
   local pass stuck expected
   expected="$pvcs"
   for pass in 1 2 3 4 5 6; do
-    stuck=$(oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" -o json 2>/dev/null \
+    if ! stuck=$(oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" -o json 2>/dev/null \
       | python3 -c "
 import json, sys
 want = {n for n in sys.argv[1].splitlines() if n.strip()}
 data = json.load(sys.stdin)
-for item in data.get('items', []):
+for item in data['items']:
     name = item['metadata']['name']
     if name in want:
         print(name)
-" "$expected" 2>/dev/null || true)
+" "$expected" 2>/dev/null); then
+      echo " PVC verification read failed; retrying ($pass/6)" >&2
+      sleep 5
+      continue
+    fi
     if [[ -z "$stuck" ]]; then
       break
     fi
@@ -736,14 +745,16 @@ for item in data.get('items', []):
   done
 
   local remaining
-  remaining=$(oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" -o json 2>/dev/null \
+  if ! remaining=$(oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" -o json 2>/dev/null \
     | python3 -c "
 import json, sys
 want = {n for n in sys.argv[1].splitlines() if n.strip()}
 data = json.load(sys.stdin)
-print(sum(1 for i in data.get('items', []) if i['metadata']['name'] in want))
-" "$expected" 2>/dev/null || echo 0)
-  remaining=${remaining:-0}
+print(sum(1 for i in data['items'] if i['metadata']['name'] in want))
+" "$expected" 2>/dev/null); then
+    echo "Error: could not verify ${label} PVC deletion" >&2
+    return 1
+  fi
   if [[ "$remaining" -gt 0 ]]; then
     echo -e "${RED} ❌ $remaining ${label} PVC(s) still remain in $VM_NAMESPACE${NC}"
     oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" 2>/dev/null || true
@@ -809,72 +820,71 @@ cleanup_stuck_leftover_pvcs() {
   delete_named_pvcs "stuck leftover" <<< "$pvcs"
 }
 
-# Remove PVs that were bound to specific PVC claim names in gitops-vms.
-cleanup_pvs_for_claims() {
-  local claims="$1"
-  echo ""
-  echo "Step 5: Removing orphan PVs for deleted standalone PVC claim(s)..."
-
-  if [[ -z "${claims//[$'\n']/}" ]]; then
-    echo " No claim names to match"
-    return 0
-  fi
-
-  local pvs deleted_count=0
-  pvs=$(oc --kubeconfig="$KUBECONFIG" get pv -o json 2>/dev/null \
-    | python3 -c "
+# Record selection on the PV before deleting its PVC. Retain volumes outlive
+# claims, so a later invocation must be able to resume without that PVC.
+mark_pvs_for_cleanup() {
+  local claims="$1" pvs pv
+  [[ -n "$claims" ]] || return 0
+  if ! pvs=$(oc --kubeconfig="$KUBECONFIG" get pv -o json | python3 -c '
 import json, sys
-ns = sys.argv[1]
-want = {n for n in sys.argv[2].splitlines() if n.strip()}
-data = json.load(sys.stdin)
-for item in data.get('items', []):
-    ref = item.get('spec', {}).get('claimRef') or {}
-    if ref.get('namespace') == ns and ref.get('name') in want:
-        print(item['metadata']['name'])
-" "$VM_NAMESPACE" "$claims" 2>/dev/null || true)
-
-  if [[ -z "$pvs" ]]; then
-    echo " No PVs bound to deleted standalone claims"
-    return 0
-  fi
-
-  while IFS= read -r pv; do
-    [[ -z "$pv" ]] && continue
-    echo " Deleting PV: $pv"
-    if oc --kubeconfig="$KUBECONFIG" delete pv "$pv" --ignore-not-found --wait=false &>/dev/null; then
-      if oc --kubeconfig="$KUBECONFIG" get pv "$pv" &>/dev/null; then
-        echo " Clearing finalizers on stuck PV: $pv"
-        oc --kubeconfig="$KUBECONFIG" patch pv "$pv" \
-          --type=merge -p '{"metadata":{"finalizers":null}}' &>/dev/null || true
-      fi
-      deleted_count=$((deleted_count + 1))
-    else
-      echo -e " ${YELLOW} ⚠️ Failed to delete PV: $pv${NC}"
-    fi
-  done <<< "$pvs"
-
-  local remaining=0 try
-  for try in 1 2 3 4 5 6; do
-    remaining=$(oc --kubeconfig="$KUBECONFIG" get pv -o json 2>/dev/null \
-      | python3 -c "
-import json, sys
-ns = sys.argv[1]
-want = {n for n in sys.argv[2].splitlines() if n.strip()}
-data = json.load(sys.stdin)
-print(sum(1 for i in data.get('items', [])
-    if (i.get('spec', {}).get('claimRef') or {}).get('namespace') == ns
-    and (i.get('spec', {}).get('claimRef') or {}).get('name') in want))
-" "$VM_NAMESPACE" "$claims" 2>/dev/null || echo 0)
-    remaining=${remaining:-0}
-    [[ "$remaining" -eq 0 ]] && break
-    [[ "$try" -lt 6 ]] && sleep 5
-  done
-  if [[ "$remaining" -gt 0 ]]; then
-    echo -e "${YELLOW} ⚠️ $remaining PV(s) for standalone claims still remain${NC}"
+ns, claims = sys.argv[1], set(sys.argv[2].splitlines())
+for item in json.load(sys.stdin)["items"]:
+    ref = item.get("spec", {}).get("claimRef") or {}
+    if ref.get("namespace") == ns and ref.get("name") in claims:
+        print(item["metadata"]["name"])
+' "$VM_NAMESPACE" "$claims"); then
     return 1
   fi
-  echo -e "${GREEN} ✅ Removed $deleted_count orphan PV(s) for standalone claims${NC}"
-  return 0
+  while IFS= read -r pv; do
+    [[ -n "$pv" ]] || continue
+    oc --kubeconfig="$KUBECONFIG" label pv "$pv" \
+      ramendr.openshift.io/cleanup-selected=true --overwrite >/dev/null || return 1
+  done <<< "$pvs"
+}
+
+# Only selected, now-orphaned PVs qualify. The persistent label permits retry
+# after a PVC disappeared; unrelated replica PVs are never selected by namespace.
+cleanup_pvs_for_claims() {
+  local claims="$1" existing pvs pv remaining try
+  existing=""
+  # A successful namespace GET may already have confirmed its absence.
+  if [[ "${2:-0}" != "1" ]] && ! existing=$(oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" -o json \
+    | python3 -c 'import json,sys; print("\n".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"]))'); then
+    return 1
+  fi
+  if ! pvs=$(oc --kubeconfig="$KUBECONFIG" get pv -o json | python3 -c '
+import json, sys
+ns, claims, existing = sys.argv[1], set(sys.argv[2].splitlines()), set(sys.argv[3].splitlines())
+for item in json.load(sys.stdin)["items"]:
+    ref = item.get("spec", {}).get("claimRef") or {}
+    selected = (item["metadata"].get("labels") or {}).get("ramendr.openshift.io/cleanup-selected") == "true"
+    if (ref.get("namespace") == ns and ref.get("name") not in existing
+            and (ref.get("name") in claims or selected)):
+        print(item["metadata"]["name"])
+' "$VM_NAMESPACE" "$claims" "$existing"); then
+    return 1
+  fi
+  [[ -n "$pvs" ]] || return 0
+  while IFS= read -r pv; do
+    [[ -n "$pv" ]] || continue
+    echo " Deleting selected orphan PV: $pv"
+    oc --kubeconfig="$KUBECONFIG" delete pv "$pv" --ignore-not-found --wait=false >/dev/null || return 1
+    oc --kubeconfig="$KUBECONFIG" patch pv "$pv" --type=merge \
+      -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+  done <<< "$pvs"
+  for try in 1 2 3 4 5 6; do
+    if ! remaining=$(oc --kubeconfig="$KUBECONFIG" get pv -o json | python3 -c '
+import json, sys
+want = set(sys.argv[1].splitlines())
+print(sum(i["metadata"]["name"] in want for i in json.load(sys.stdin)["items"]))
+' "$pvs"); then
+      return 1
+    fi
+    [[ "$remaining" -eq 0 ]] && return 0
+    [[ "$try" -lt 6 ]] && sleep 5
+  done
+  echo "Error: $remaining selected orphan PV(s) remain; retry cleanup to resume" >&2
+  return 1
 }
 
 # Remove cluster-scoped PVs that were bound to gitops-vms (common with Retain reclaim policy).
@@ -958,7 +968,15 @@ main() {
   fi
 
   # Verify namespace exists
-  if ! oc --kubeconfig="$KUBECONFIG" get namespace "$VM_NAMESPACE" &>/dev/null; then
+  local namespace
+  if ! namespace=$(oc --kubeconfig="$KUBECONFIG" get namespace "$VM_NAMESPACE" --ignore-not-found -o name); then
+    echo "Error: could not read namespace $VM_NAMESPACE on $NON_PRIMARY_CLUSTER" >&2
+    exit 1
+  fi
+  if [[ -z "$namespace" ]]; then
+    if [[ "$LIST_STUCK_PVCS" -eq 0 && "$SKIP_PVCS" -eq 1 ]]; then
+      cleanup_pvs_for_claims "" 1 || exit 1
+    fi
     echo -e "${YELLOW} ⚠️ Namespace $VM_NAMESPACE does not exist on cluster $NON_PRIMARY_CLUSTER${NC}"
     echo " Nothing to clean up"
     exit 0
@@ -975,6 +993,10 @@ main() {
 
   # List resources directly from the target cluster (including orphaned PVCs)
   if ! list_cluster_resources; then
+    # A retry can have only marked Retain PVs left, with no PVC/workload to list.
+    if [[ "$SKIP_PVCS" -eq 1 ]]; then
+      cleanup_pvs_for_claims "" || exit 1
+    fi
     exit 0
   fi
 
@@ -1033,12 +1055,14 @@ main() {
       echo -e "${RED}Error: could not list PVCs on $NON_PRIMARY_CLUSTER${NC}"
       exit 1
     fi
-    if ! cleanup_unmanaged_pvcs "$unmanaged_pvcs"; then
+    if ! mark_pvs_for_cleanup "$unmanaged_pvcs" || ! cleanup_unmanaged_pvcs "$unmanaged_pvcs"; then
       echo -e "${RED}Error: unmanaged PVC cleanup incomplete on $NON_PRIMARY_CLUSTER${NC}"
       exit 1
     fi
-    cleanup_pvs_for_claims "$unmanaged_pvcs" || \
-      echo -e "${YELLOW}Warning: Some orphan PVs for unmanaged claims may remain${NC}"
+    if ! cleanup_pvs_for_claims "$unmanaged_pvcs"; then
+      echo "Error: selected orphan PV cleanup incomplete" >&2
+      exit 1
+    fi
 
     if [[ "$CLEANUP_STUCK_PVCS" -eq 1 ]]; then
       if ! in_use=$(list_pvc_claims_in_use) || ! live_vgrs=$(list_live_vgrs); then
@@ -1049,12 +1073,14 @@ main() {
         echo -e "${RED}Error: could not list PVCs on $NON_PRIMARY_CLUSTER${NC}"
         exit 1
       fi
-      if ! cleanup_stuck_leftover_pvcs "$stuck_pvcs"; then
+      if ! mark_pvs_for_cleanup "$stuck_pvcs" || ! cleanup_stuck_leftover_pvcs "$stuck_pvcs"; then
         echo -e "${RED}Error: stuck PVC cleanup incomplete on $NON_PRIMARY_CLUSTER${NC}"
         exit 1
       fi
-      cleanup_pvs_for_claims "$stuck_pvcs" || \
-        echo -e "${YELLOW}Warning: Some orphan PVs for stuck claims may remain${NC}"
+      if ! cleanup_pvs_for_claims "$stuck_pvcs"; then
+        echo "Error: selected orphan PV cleanup incomplete" >&2
+        exit 1
+      fi
     fi
   else
     if ! cleanup_pvcs; then

@@ -46,7 +46,7 @@ if [[ "$CLEANUP_STUCK_PVCS" == "1" ]]; then
   cleanup_flags+=(--cleanup-stuck-pvcs)
 fi
 if ! "$REPO_ROOT/scripts/cleanup-gitops-vms-non-primary.sh" "${cleanup_flags[@]}"; then
-  err "Cleanup failed or was blocked by DRPC safety guards."
+  err "Cleanup failed, selected orphan PVs remain, or DRPC safety guards blocked it."
   exit 1
 fi
 echo ""

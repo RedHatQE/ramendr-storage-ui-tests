@@ -318,8 +318,11 @@ After DR in the UI, run:
 ./scripts/dr-validation/post-dr-automation.sh
 ```
 
-Defaults enforce an RPO equal to the DRPolicy `schedulingInterval` (5 minutes for
-`5m-vm`) and a **20-minute RTO** (warn at 15 minutes): override with
+Defaults enforce an RPO equal to the DRPolicy `schedulingInterval` when lookup
+succeeds (5 minutes for `5m-vm`) and a **20-minute RTO** (warn at 15 minutes). If
+policy lookup fails, `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` defaults to 300;
+a PASS against that fallback does not establish compliance with the policy
+interval. Override the limits with
 `DR_VALIDATION_MAX_RPO_SECONDS`, `RAMENDR_SANITY_MAX_RTO_SECONDS=1200`, and
 `RAMENDR_SANITY_RTO_WARN_SECONDS=900`.
 
