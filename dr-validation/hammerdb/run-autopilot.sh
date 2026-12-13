@@ -11,6 +11,14 @@ fi
 HAMMERDB_HOME="${HAMMERDB_HOME:-${DR_VALIDATION_HAMMERDB_HOME:-/opt/hammerdb/current}}"
 WAREHOUSES="${DR_VALIDATION_HAMMERDB_WAREHOUSES:-1}"
 VUS="${DR_VALIDATION_HAMMERDB_VUS:-2}"
+STATE_DIR="${DR_VALIDATION_HAMMERDB_STATE_DIR:-${DR_VALIDATION_DATA_ROOT:-/var/lib/ramendr-dr-validation}/hammerdb}"
+for setting in WAREHOUSES VUS; do
+  if [[ ! "${!setting}" =~ ^[1-9][0-9]*$ ]]; then
+    rm -f "${STATE_DIR}/schema-built"
+    echo "ERROR: ${setting} must be a positive integer" >&2
+    exit 1
+  fi
+done
 BUILD_VUS="${VUS}"
 if [[ "${WAREHOUSES}" -lt "${BUILD_VUS}" ]]; then
   BUILD_VUS="${WAREHOUSES}"
@@ -29,7 +37,6 @@ export PG_PASSWORD PG_SUPERUSER_PASSWORD
 
 cd "$HAMMERDB_HOME"
 
-STATE_DIR="/var/lib/ramendr-dr-validation/hammerdb"
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
 export TMPDIR="${STATE_DIR}/tmp"
@@ -109,15 +116,51 @@ while {1} {
 EOF
 }
 
+schema_is_complete() {
+  local psql="${DR_VALIDATION_PSQL:-psql}" result
+  if ! command -v "$psql" >/dev/null 2>&1; then
+    psql="${DR_VALIDATION_PG_LIB_DIR:-/opt/pgdistro/percona-postgresql16/lib}/../bin/psql"
+  fi
+  # HammerDB can return zero even when its VU failed. Check the actual tables
+  # and procedures; suppress client diagnostics that could contain credentials.
+  result="$(PGPASSWORD="$PG_PASSWORD" "$psql" -X -w -v ON_ERROR_STOP=1 \
+    -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" -Atqc "
+SELECT
+  (SELECT count(*) FROM public.warehouse) >= ${WAREHOUSES}
+  AND (SELECT count(*) FROM public.district) >= 10::bigint * ${WAREHOUSES}
+  AND (SELECT count(*) FROM public.customer) >= 30000::bigint * ${WAREHOUSES}
+  AND (SELECT count(*) FROM public.stock) >= 100000::bigint * ${WAREHOUSES}
+  AND (SELECT count(*) FROM public.item) >= 100000
+  AND (SELECT count(*) FROM public.orders) >= 30000::bigint * ${WAREHOUSES}
+  AND (SELECT count(*) FROM public.history) >= 30000::bigint * ${WAREHOUSES}
+  AND (SELECT count(*) FROM public.order_line) >= 150000::bigint * ${WAREHOUSES}
+  AND (SELECT count(*) FROM public.new_order) >= 0
+  AND (SELECT count(DISTINCT p.proname) FROM pg_proc p
+       JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='public' AND p.prokind='p'
+       AND p.proname IN ('neword','payment','delivery','ostat','slev')) = 5;
+" 2>/dev/null)" || return 1
+  [[ "$result" == "t" ]]
+}
+
 if [[ ! -f "${STATE_DIR}/schema-built" ]]; then
   echo "Building HammerDB TPC-C schema (${WAREHOUSES} warehouse(s))..."
   write_build_script
   if ! ./hammerdbcli tcl auto "${STATE_DIR}/buildschema.tcl"; then
+    rm -f "${STATE_DIR}/schema-built"
     echo "ERROR: HammerDB buildschema failed"
     exit 1
   fi
-  touch "${STATE_DIR}/schema-built"
 fi
+
+# Revalidate even an existing marker: --build-only must not silently accept a
+# stale marker left by an earlier failed build. Failures leave no completion flag.
+rm -f "${STATE_DIR}/schema-built"
+if ! schema_is_complete; then
+  echo "ERROR: HammerDB TPC-C schema is incomplete or cannot be verified" >&2
+  exit 1
+fi
+touch "${STATE_DIR}/schema-built"
 
 if [[ "${1:-}" == "--build-only" ]]; then
   exit 0

@@ -322,7 +322,7 @@ def assert_hammerdb_tpcc_advanced(previous: dict, current: dict) -> None:
     """Reject frozen, decreasing, missing or incomparable TPC-C counters."""
     backend = current.get("database_backend")
     counters = {
-        "postgres": ("orders", "history", "new_order", "order_line"),
+        "postgres": ("orders", "history", "order_line"),
         "mssql": ("orders", "history"),
     }
     assert backend in counters, f"Unsupported database backend: {backend!r}"

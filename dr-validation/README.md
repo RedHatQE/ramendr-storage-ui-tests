@@ -19,7 +19,7 @@ Set `DR_VALIDATION_MODE=timestamp` to use the original per-VM timestamp writer
 2. **Before DR (sanity)** — after `gitops-vm-protection` is Healthy, sanity starts
    autopilot + audit on every VM (`systemctl enable --now` / Windows AtStartup so both
    resume after failover reboot), polls until the audit is fresh and two snapshots
-   show TPC-C growth on every VM (PostgreSQL: orders/history/new_order/order_line;
+   show TPC-C growth on every VM (PostgreSQL: orders/history/order_line;
    SQL Server: orders/history), then captures a fresh baseline immediately before
    each Initiate (failover and relocate). For manual DR:
    `./scripts/dr-validation/start-hammerdb-load-incluster.sh`, then
@@ -45,6 +45,11 @@ without starting OLTP. It does not drop an existing database: HammerDB requires
 a new or empty database. Validate the completed schema and build marker before
 enabling the workload. Generated Tcl uses environment credentials and disables
 the jobs repository so configuration is not persisted there.
+The wrapper rejects invalid warehouse/VU counts and verifies the populated tables
+and all five procedures before recording completion. `new_order` must exist but
+need not grow: delivery transactions drain this queue.
+Installer and wrapper share `DR_VALIDATION_HAMMERDB_STATE_DIR`, defaulting to
+`${DR_VALIDATION_DATA_ROOT:-/var/lib/ramendr-dr-validation}/hammerdb`.
 
 Do **not** `TRUNCATE`/`DELETE` TPC-C tables to reclaim space: post-DR compare treats
 row-count drops as data loss, and live TPC-C needs FK-consistent rows.

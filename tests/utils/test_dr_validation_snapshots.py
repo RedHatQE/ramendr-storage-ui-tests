@@ -250,7 +250,6 @@ def test_progress_accepts_both_backends(progress_pair: tuple[Path, Path]) -> Non
     [
         ("linux", "orders"),
         ("linux", "history"),
-        ("linux", "new_order"),
         ("linux", "order_line"),
         ("windows", "orders"),
         ("windows", "history"),
@@ -285,8 +284,27 @@ def test_progress_rejects_missing_or_invalid_counters(
     progress_pair: tuple[Path, Path], value
 ) -> None:
     previous, current = progress_pair
-    _change_snapshot(current, "linux", lambda p: p["tpcc"].update(new_order=value))
-    with pytest.raises(AssertionError, match="new_order"):
+    _change_snapshot(current, "linux", lambda p: p["tpcc"].update(order_line=value))
+    with pytest.raises(AssertionError, match="order_line"):
+        assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
+
+
+@pytest.mark.parametrize("queue_size", [0, 1])
+def test_progress_allows_drained_or_unchanged_new_order(
+    progress_pair: tuple[Path, Path], queue_size: int
+) -> None:
+    previous, current = progress_pair
+    _change_snapshot(previous, "linux", lambda p: p["tpcc"].update(new_order=1))
+    _change_snapshot(current, "linux", lambda p: p["tpcc"].update(new_order=queue_size))
+    assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
+
+
+def test_progress_still_requires_new_order_table(
+    progress_pair: tuple[Path, Path],
+) -> None:
+    previous, current = progress_pair
+    _change_snapshot(current, "linux", lambda p: p["tpcc"].pop("new_order"))
+    with pytest.raises(AssertionError, match="new_order: missing"):
         assert_all_hammerdb_snapshots_ready(current, previous_snapshot_dir=previous)
 
 

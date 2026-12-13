@@ -5,6 +5,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
+import pytest
+
 
 AUTOPILOT = (
     Path(__file__).resolve().parents[2] / "dr-validation/hammerdb/run-autopilot.sh"
@@ -19,7 +21,7 @@ def test_generated_tcl_keeps_credentials_in_environment(tmp_path: Path) -> None:
             'if [[ ! -f "${STATE_DIR}/schema-built" ]]', 1
         )[0]
     )
-    env = os.environ.copy()
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
     env.update(
         STATE_DIR=str(tmp_path),
         PG_HOST="127.0.0.1",
@@ -82,3 +84,175 @@ exit 0
         assert not result.stderr
         assert env["PG_PASSWORD"] not in result.stdout
         assert env["PG_SUPERUSER_PASSWORD"] not in result.stdout
+
+
+@pytest.fixture
+def mock_autopilot(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    home = tmp_path / "hammerdb"
+    home.mkdir()
+    cli = home / "hammerdbcli"
+    cli.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$3" >> "$MOCK_CLI_CALLS"\n'
+        'exit "${MOCK_CLI_EXIT:-0}"\n'
+    )
+    cli.chmod(0o755)
+    psql = tmp_path / "psql"
+    psql.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$MOCK_SQL_CALLS"\n'
+        'printf "%s\\n" "${MOCK_SCHEMA_RESULT-t}"\nexit "${MOCK_SQL_EXIT:-0}"\n'
+    )
+    psql.chmod(0o755)
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
+    for key in tuple(env):
+        if key.startswith("DR_VALIDATION_") or key == "HAMMERDB_HOME":
+            env.pop(key)
+    env.update(
+        DR_VALIDATION_DB_ENV_FILE=str(tmp_path / "absent.env"),
+        DR_VALIDATION_DATA_ROOT=str(tmp_path / "custom data root"),
+        HAMMERDB_HOME=str(home),
+        DR_VALIDATION_PSQL=str(psql),
+        MOCK_CLI_CALLS=str(tmp_path / "cli-calls"),
+        MOCK_SQL_CALLS=str(tmp_path / "sql-calls"),
+    )
+    return env, tmp_path / "custom data root" / "hammerdb"
+
+
+def _run_build(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(AUTOPILOT), "--build-only"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_build_only_validates_before_marking_complete(
+    mock_autopilot: tuple[dict[str, str], Path], override: bool
+) -> None:
+    env, state = mock_autopilot
+    if override:
+        state = state.parent / "explicit state"
+        env["DR_VALIDATION_HAMMERDB_STATE_DIR"] = str(state)
+    result = _run_build(env)
+    assert result.returncode == 0, result.stderr
+    assert (state / "schema-built").exists()
+    calls = Path(env["MOCK_CLI_CALLS"]).read_text().splitlines()
+    assert calls == [str(state / "buildschema.tcl")]
+    assert "public.orders" in Path(env["MOCK_SQL_CALLS"]).read_text()
+
+
+@pytest.mark.parametrize("setting", ["WAREHOUSES", "VUS"])
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "invalid"])
+def test_invalid_build_settings_never_invoke_hammerdb(
+    mock_autopilot: tuple[dict[str, str], Path], setting: str, value: str
+) -> None:
+    env, state = mock_autopilot
+    state.mkdir(parents=True)
+    (state / "schema-built").touch()
+    env[f"DR_VALIDATION_HAMMERDB_{setting}"] = value
+    result = _run_build(env)
+    assert result.returncode != 0
+    assert "positive integer" in result.stderr
+    assert not (state / "schema-built").exists()
+    assert not Path(env["MOCK_CLI_CALLS"]).exists()
+    assert not Path(env["MOCK_SQL_CALLS"]).exists()
+
+
+@pytest.mark.parametrize("stale_marker", [False, True])
+@pytest.mark.parametrize("query_result,query_exit", [("f", "0"), ("", "0"), ("t", "1")])
+def test_build_only_rejects_unverified_schema_even_after_cli_success(
+    mock_autopilot: tuple[dict[str, str], Path],
+    stale_marker: bool,
+    query_result: str,
+    query_exit: str,
+) -> None:
+    env, state = mock_autopilot
+    if stale_marker:
+        state.mkdir(parents=True)
+        (state / "schema-built").touch()
+    env.update(MOCK_SCHEMA_RESULT=query_result, MOCK_SQL_EXIT=query_exit)
+    result = _run_build(env)
+    assert result.returncode != 0
+    assert "cannot be verified" in result.stderr
+    assert not (state / "schema-built").exists()
+
+
+def test_build_failure_leaves_no_marker(
+    mock_autopilot: tuple[dict[str, str], Path],
+) -> None:
+    env, state = mock_autopilot
+    env["MOCK_CLI_EXIT"] = "1"
+    assert _run_build(env).returncode != 0
+    assert not (state / "schema-built").exists()
+    assert not Path(env["MOCK_SQL_CALLS"]).exists()
+
+
+def test_existing_complete_build_is_verified_without_rebuilding(
+    mock_autopilot: tuple[dict[str, str], Path],
+) -> None:
+    env, state = mock_autopilot
+    state.mkdir(parents=True)
+    (state / "schema-built").touch()
+    assert _run_build(env).returncode == 0
+    assert (state / "schema-built").exists()
+    assert not Path(env["MOCK_CLI_CALLS"]).exists()
+    assert Path(env["MOCK_SQL_CALLS"]).exists()
+
+
+@pytest.mark.parametrize("already_populated", [False, True])
+@pytest.mark.parametrize("override", [False, True])
+def test_installer_and_wrapper_share_marker_directory(
+    mock_autopilot: tuple[dict[str, str], Path],
+    already_populated: bool,
+    override: bool,
+) -> None:
+    env, state = mock_autopilot
+    if override:
+        state = state.parent / "explicit state"
+        env["DR_VALIDATION_HAMMERDB_STATE_DIR"] = str(state)
+    installer = AUTOPILOT.with_name("install-on-vm.sh").read_text()
+    settings = "\n".join(
+        line
+        for line in installer.splitlines()
+        if line.startswith(("DATA_ROOT=", "HAMMERDB_STATE_DIR="))
+    )
+    block = (
+        'if ! tpcc_schema_populated; then\n  echo "Starting HammerDB'
+        + installer.split(
+            'if ! tpcc_schema_populated; then\n  echo "Starting HammerDB', 1
+        )[1].split('tpcc_tables="', 1)[0]
+    )
+    ready = state.parent / "mock-populated"
+    if already_populated:
+        ready.parent.mkdir(parents=True, exist_ok=True)
+        ready.touch()
+    env.update(MOCK_READY=str(ready), MOCK_AUTOPILOT=str(AUTOPILOT))
+    harness = r"""
+set -euo pipefail
+tpcc_schema_populated() { [[ -f "$MOCK_READY" ]]; }
+stop_hammerdb_writer_units() { :; }
+sudo() {
+  if [[ "$*" == 'systemctl start ramendr-dr-hammerdb.service' ]]; then
+    DR_VALIDATION_HAMMERDB_STATE_DIR="$HAMMERDB_STATE_DIR" bash "$MOCK_AUTOPILOT" --build-only
+    touch "$MOCK_READY"
+  elif [[ "$*" != 'systemctl stop ramendr-dr-hammerdb.service' ]]; then
+    echo 'Unexpected sudo command' >&2; return 1
+  fi
+}
+sleep() { echo 'Unexpected wait: marker paths differ' >&2; return 1; }
+"""
+    result = subprocess.run(
+        ["bash", "-c", settings + harness + block],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    if already_populated:
+        assert not Path(env["MOCK_CLI_CALLS"]).exists()
+        assert not (state / "schema-built").exists()
+    else:
+        assert (state / "schema-built").exists()

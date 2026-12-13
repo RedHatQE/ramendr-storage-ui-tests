@@ -9,6 +9,7 @@ source "${SCRIPT_DIR}/lib/ensure-data-disk-linux.sh"
 
 REPO_ROOT="${REPO_ROOT:-/tmp/ramendr-dr-validation-install}"
 DATA_ROOT="${DR_VALIDATION_DATA_ROOT:-/var/lib/ramendr-dr-validation}"
+HAMMERDB_STATE_DIR="${DR_VALIDATION_HAMMERDB_STATE_DIR:-${DATA_ROOT}/hammerdb}"
 DATA_DISK_MOUNT="${DR_VALIDATION_DATA_DISK_MOUNT:-/mnt/ramendr-data}"
 OS_TABLESPACE_NAME="${DR_VALIDATION_OS_TABLESPACE:-ramendr_os}"
 OS_TABLESPACE_DIR="${DR_VALIDATION_OS_TABLESPACE_DIR:-${DATA_ROOT}/postgres/os-tablespace}"
@@ -103,9 +104,9 @@ echo "=== RamenDR HammerDB install (PostgreSQL) ==="
 
 ensure_dr_validation_data_disk
 
-sudo install -m 0755 -d "$DATA_ROOT/postgres" "$ENV_DIR" "${DATA_ROOT}/hammerdb" "${DATA_ROOT}/hammerdb/tmp"
+sudo install -m 0755 -d "$DATA_ROOT/postgres" "$ENV_DIR" "$HAMMERDB_STATE_DIR" "${HAMMERDB_STATE_DIR}/tmp"
 sudo install -m 0755 -d "${DATA_DISK_MOUNT}/postgres"
-sudo chown -R cloud-user:cloud-user "${DATA_ROOT}/hammerdb" || true
+sudo chown -R cloud-user:cloud-user "$HAMMERDB_STATE_DIR" || true
 
 dnf_rhel_repos_enabled() {
   sudo dnf repolist enabled 2>/dev/null | grep -qE 'rhel-|codeready|baseos|appstream'
@@ -388,6 +389,7 @@ DR_VALIDATION_PG_SCHEMA=public
 DR_VALIDATION_PG_AUDIT_TABLE=dr_validation_audit
 DR_VALIDATION_HAMMERDB_WAREHOUSES=${WAREHOUSES}
 DR_VALIDATION_HAMMERDB_HOME=${HAMMERDB_HOME}
+DR_VALIDATION_HAMMERDB_STATE_DIR="${HAMMERDB_STATE_DIR}"
 DR_VALIDATION_PG_LIB_DIR=${PG_HOME}/lib
 DR_VALIDATION_DATA_DISK_MOUNT=${DATA_DISK_MOUNT}
 DR_VALIDATION_PGDATA=${PGDATA}
@@ -437,7 +439,8 @@ Requires=ramendr-postgresql.service
 Type=simple
 User=cloud-user
 Group=cloud-user
-Environment=TMPDIR=${DATA_ROOT}/hammerdb/tmp
+Environment=TMPDIR=${HAMMERDB_STATE_DIR}/tmp
+Environment="DR_VALIDATION_HAMMERDB_STATE_DIR=${HAMMERDB_STATE_DIR}"
 EnvironmentFile=-${ENV_FILE}
 ExecStart=/usr/local/bin/ramendr-hammerdb-autopilot
 Restart=always
@@ -449,7 +452,7 @@ EOF
 
 if ! tpcc_schema_populated; then
   echo "Resetting HammerDB TPC-C database (missing or empty schema)..."
-  sudo rm -f "${DATA_ROOT}/hammerdb/schema-built"
+  sudo rm -f "${HAMMERDB_STATE_DIR}/schema-built"
   sudo systemctl stop ramendr-dr-hammerdb.service ramendr-dr-db-audit.service 2>/dev/null || true
   sudo -u postgres "$PSQL" -v ON_ERROR_STOP=1 <<SQL
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$(pg_quote_literal "$PG_DATABASE") AND pid <> pg_backend_pid();
@@ -476,7 +479,7 @@ if ! tpcc_schema_populated; then
   for _ in $(seq 1 60); do
     # Autopilot writes this marker only after hammerdbcli returns. Procedures
     # alone can appear before the final statistics/commit work has finished.
-    if [[ -f "${DATA_ROOT}/hammerdb/schema-built" ]] && tpcc_schema_populated; then
+    if [[ -f "${HAMMERDB_STATE_DIR}/schema-built" ]] && tpcc_schema_populated; then
       schema_ready=1
       break
     fi
