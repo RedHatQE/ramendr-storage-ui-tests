@@ -646,11 +646,6 @@ def _save_hammerdb_baseline_snapshot(*, phase: str) -> None:
     if os.getenv("DR_VALIDATION_MODE", "hammerdb") != "hammerdb":
         return
 
-    if phase == "relocate":
-        # Both DR flows pass here after failover. A check from before the reboot
-        # does not prove that OLTP resumed on the new primary.
-        _require_hammerdb_oltp_recording(force=True)
-
     script_path = (
         _repo_root() / "scripts" / "dr-validation" / "save-db-baseline-snapshot.sh"
     )
@@ -1881,6 +1876,7 @@ def _run_force_full_sanity_dr_flow(
             f"{state_before_relocate['status']!r}"
         )
 
+        _require_hammerdb_oltp_recording(force=True)
         drpc_page.open_relocate_dialog(drpc_name)
         drpc_page.assert_relocate_dialog_contents()
         _save_hammerdb_baseline_snapshot(phase="relocate")
@@ -2375,6 +2371,7 @@ class TestUiSanity:
                 )
 
                 # --- Relocate from secondary back to primary ---
+                _require_hammerdb_oltp_recording(force=True)
                 drpc_page.open_relocate_dialog("gitops-vm-protection")
                 drpc_page.assert_relocate_dialog_contents()
                 _save_hammerdb_baseline_snapshot(phase="relocate")

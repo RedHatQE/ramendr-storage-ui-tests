@@ -256,7 +256,7 @@ def _patch_common(
         },
     )
     monkeypatch.setattr(sanity, "_save_hammerdb_baseline_snapshot", lambda **kw: None)
-    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", lambda: None)
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", lambda **kw: None)
     monkeypatch.setattr(sanity, "_run_cleanup_non_primary_cluster", lambda **kw: None)
     monkeypatch.setattr(
         sanity, "_wait_for_vms_running_with_ssh_service", lambda *a, **kw: []
@@ -677,6 +677,51 @@ def test_force_full_fresh_run_reports_failover_pass_and_relocate_pass(monkeypatc
 
     assert client.outcome_for_parent("VIRTDR-392") == "3"  # PASS
     assert client.outcome_for_parent("VIRTDR-389") == "3"  # PASS
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_relocate_checks_growth_before_opening_dialog(monkeypatch, force_full, frozen):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch)
+    order = []
+
+    def check(*, force=False):
+        if force:
+            order.append("growth")
+            if frozen:
+                pytest.fail("OLTP did not resume after failover")
+
+    def baseline(*, phase):
+        if phase == "relocate":
+            order.append("baseline")
+
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", check)
+    monkeypatch.setattr(sanity, "_save_hammerdb_baseline_snapshot", baseline)
+    monkeypatch.setattr(
+        _FakeDRPCPage,
+        "open_relocate_dialog",
+        lambda self, name: order.append("dialog"),
+    )
+    if frozen:
+        with pytest.raises(pytest.fail.Exception, match="did not resume"):
+            _run_sanity_test(
+                monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+            )
+        assert order == ["growth"]
+        assert client.outcome_for_parent("VIRTDR-389") != "2"
+    else:
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+        assert order == ["growth", "dialog", "baseline"]
 
 
 def test_force_full_failover_and_relocate_share_one_run_id(monkeypatch):

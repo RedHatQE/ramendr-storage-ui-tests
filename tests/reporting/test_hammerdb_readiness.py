@@ -78,18 +78,13 @@ def test_forced_readiness_rechecks_writers_started_before_failover(monkeypatch):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("frozen", [False, True])
-def test_relocate_rechecks_growth_before_capturing_baseline(monkeypatch, frozen):
+def test_baseline_capture_does_not_poll_with_dialog_open(monkeypatch):
     monkeypatch.setenv("DR_VALIDATION_MODE", "hammerdb")
-    monkeypatch.setattr(sanity, "hammerdb_mode_active", lambda: True)
     monkeypatch.setattr(sanity, "_SKIP_DR_TIMESTAMP_VALIDATION", False)
-    monkeypatch.setattr(sanity, "_hammerdb_oltp_started", True)
     calls = []
 
     def wait(path):
-        calls.append("growth")
-        if frozen:
-            pytest.fail("TPC-C counters did not grow after failover")
+        pytest.fail("Growth must be checked before opening the relocate dialog")
 
     def capture(*args, **kwargs):
         calls.append("baseline")
@@ -97,13 +92,8 @@ def test_relocate_rechecks_growth_before_capturing_baseline(monkeypatch, frozen)
 
     monkeypatch.setattr(sanity, "_wait_until_hammerdb_oltp_ready", wait)
     monkeypatch.setattr(sanity.subprocess, "run", capture)
-    if frozen:
-        with pytest.raises(pytest.fail.Exception, match="did not grow"):
-            sanity._save_hammerdb_baseline_snapshot(phase="relocate")
-        assert calls == ["growth"]
-    else:
-        sanity._save_hammerdb_baseline_snapshot(phase="relocate")
-        assert calls == ["growth", "baseline"]
+    sanity._save_hammerdb_baseline_snapshot(phase="relocate")
+    assert calls == ["baseline"]
 
 
 def test_readiness_failure_keeps_manual_start_hint(monkeypatch):
