@@ -300,7 +300,11 @@ def assert_all_hammerdb_snapshots_ready(
     assert previous_snapshot_dir is not None, (
         "TPC-C progress requires two snapshots; collect a second sample"
     )
-    _assert_all_hammerdb_snapshots(previous_snapshot_dir, check)
+    # Only the latest sample needs a fresh audit; an older sample still proves
+    # growth even if collecting the next sample took longer than max_age_sec.
+    _assert_all_hammerdb_snapshots(
+        previous_snapshot_dir, assert_hammerdb_snapshot_ready
+    )
     previous = load_all_hammerdb_snapshots(previous_snapshot_dir)
     current = load_all_hammerdb_snapshots(snapshot_dir)
     assert current.keys() == previous.keys(), (

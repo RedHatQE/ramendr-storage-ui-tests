@@ -341,3 +341,17 @@ def test_progress_keeps_audit_freshness_check(progress_pair: tuple[Path, Path]) 
         assert_all_hammerdb_snapshots_ready(
             current, previous_snapshot_dir=previous, max_age_sec=90
         )
+
+
+def test_progress_allows_stale_previous_audit_with_fresh_current_sample(
+    progress_pair: tuple[Path, Path],
+) -> None:
+    previous, current = progress_pair
+    _change_snapshot(
+        previous,
+        "linux",
+        lambda p: p["audit"]["records"][0].update(committed_at="2025-12-31T23:50:00Z"),
+    )
+    assert_all_hammerdb_snapshots_ready(
+        current, previous_snapshot_dir=previous, max_age_sec=90
+    )

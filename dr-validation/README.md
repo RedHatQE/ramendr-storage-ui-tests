@@ -40,11 +40,15 @@ before any manual DR comparison. Sanity refreshes it immediately before Initiate
 The baseline collector normally refreshes audit services on its selected targets;
 set `DR_VALIDATION_SKIP_AUDIT_REFRESH=1` for collection without service restarts.
 
-On Linux, `ramendr-hammerdb-autopilot --build-only` builds the schema and exits
-without starting OLTP. It does not drop an existing database: HammerDB requires
-a new or empty database. Validate the completed schema and build marker before
-enabling the workload. Generated Tcl uses environment credentials and disables
-the jobs repository so configuration is not persisted there.
+On Linux, the installer uses the separate `ramendr-dr-hammerdb-build.service`
+unit to run `ramendr-hammerdb-autopilot --build-only` and exit without starting
+OLTP. The continuous workload unit remains flagless. The wrapper verifies an
+existing schema before building and restores a missing completion marker when
+the schema is complete. It refuses to rebuild an incomplete, nonempty or
+unverifiable database; rerun the installer for an intentional database rebuild.
+Verification failures and invalid settings preserve an existing marker.
+Generated Tcl uses environment credentials and attempts to disable the jobs
+repository when those HammerDB internals are available.
 The wrapper rejects invalid warehouse/VU counts and verifies the populated tables
 and all five procedures before recording completion. `new_order` must exist but
 need not grow: delivery transactions drain this queue.

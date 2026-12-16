@@ -14,7 +14,6 @@ VUS="${DR_VALIDATION_HAMMERDB_VUS:-2}"
 STATE_DIR="${DR_VALIDATION_HAMMERDB_STATE_DIR:-${DR_VALIDATION_DATA_ROOT:-/var/lib/ramendr-dr-validation}/hammerdb}"
 for setting in WAREHOUSES VUS; do
   if [[ ! "${!setting}" =~ ^[1-9][0-9]*$ ]]; then
-    rm -f "${STATE_DIR}/schema-built"
     echo "ERROR: ${setting} must be a positive integer" >&2
     exit 1
   fi
@@ -47,9 +46,11 @@ export LD_LIBRARY_PATH="${DR_VALIDATION_PG_LIB_DIR:+${DR_VALIDATION_PG_LIB_DIR}:
 write_build_script() {
   cat >"${STATE_DIR}/buildschema.tcl" <<EOF
 # Keep workload configuration (including credentials) out of the jobs database.
-catch {hdbjobs close}
-dict set ::genericdict commandline jobs_disable 1
-jobs::init_job_tables
+catch {
+  hdbjobs close
+  dict set ::genericdict commandline jobs_disable 1
+  jobs::init_job_tables
+}
 dbset db pg
 dbset bm TPC-C
 diset connection pg_host ${PG_HOST}
@@ -74,9 +75,11 @@ EOF
 
 write_run_script() {
   cat >"${STATE_DIR}/runload.tcl" <<'EOF'
-catch {hdbjobs close}
-dict set ::genericdict commandline jobs_disable 1
-jobs::init_job_tables
+catch {
+  hdbjobs close
+  dict set ::genericdict commandline jobs_disable 1
+  jobs::init_job_tables
+}
 proc wait_to_complete {} {
   while {![vucomplete]} {
     update
@@ -143,24 +146,43 @@ SELECT
   [[ "$result" == "t" ]]
 }
 
-if [[ ! -f "${STATE_DIR}/schema-built" ]]; then
+database_is_empty() {
+  local psql="${DR_VALIDATION_PSQL:-psql}" result
+  if ! command -v "$psql" >/dev/null 2>&1; then
+    psql="${DR_VALIDATION_PG_LIB_DIR:-/opt/pgdistro/percona-postgresql16/lib}/../bin/psql"
+  fi
+  # Fail closed on connection/query errors; never build over existing objects.
+  result="$(PGPASSWORD="$PG_PASSWORD" "$psql" -X -w -v ON_ERROR_STOP=1 \
+    -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" -Atqc "
+SELECT NOT EXISTS (
+  SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n.nspname !~ '^pg_toast' AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+);
+" 2>/dev/null)" || return 1
+  [[ "$result" == "t" ]]
+}
+
+if schema_is_complete; then
+  # Recover a missing marker without rebuilding an already populated database.
+  touch "${STATE_DIR}/schema-built"
+elif [[ -f "${STATE_DIR}/schema-built" ]] || ! database_is_empty; then
+  echo "ERROR: HammerDB TPC-C schema is incomplete or cannot be verified; refusing to rebuild an existing or unverifiable database" >&2
+  echo "Rerun install-on-vm.sh to rebuild the database." >&2
+  exit 1
+else
   echo "Building HammerDB TPC-C schema (${WAREHOUSES} warehouse(s))..."
   write_build_script
   if ! ./hammerdbcli tcl auto "${STATE_DIR}/buildschema.tcl"; then
-    rm -f "${STATE_DIR}/schema-built"
     echo "ERROR: HammerDB buildschema failed"
     exit 1
   fi
+  if ! schema_is_complete; then
+    echo "ERROR: HammerDB TPC-C schema is incomplete or cannot be verified" >&2
+    exit 1
+  fi
+  touch "${STATE_DIR}/schema-built"
 fi
-
-# Revalidate even an existing marker: --build-only must not silently accept a
-# stale marker left by an earlier failed build. Failures leave no completion flag.
-rm -f "${STATE_DIR}/schema-built"
-if ! schema_is_complete; then
-  echo "ERROR: HammerDB TPC-C schema is incomplete or cannot be verified" >&2
-  exit 1
-fi
-touch "${STATE_DIR}/schema-built"
 
 if [[ "${1:-}" == "--build-only" ]]; then
   exit 0

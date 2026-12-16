@@ -646,6 +646,11 @@ def _save_hammerdb_baseline_snapshot(*, phase: str) -> None:
     if os.getenv("DR_VALIDATION_MODE", "hammerdb") != "hammerdb":
         return
 
+    if phase == "relocate":
+        # Both DR flows pass here after failover. A check from before the reboot
+        # does not prove that OLTP resumed on the new primary.
+        _require_hammerdb_oltp_recording(force=True)
+
     script_path = (
         _repo_root() / "scripts" / "dr-validation" / "save-db-baseline-snapshot.sh"
     )
@@ -2001,14 +2006,22 @@ def _wait_until_hammerdb_oltp_ready(snapshot_root: Path) -> None:
     )
 
 
-def _require_hammerdb_oltp_recording() -> None:
+def _require_hammerdb_oltp_recording(*, force: bool = False) -> None:
     """Fail fast when the UI DR test runs without live HammerDB writers."""
     if not hammerdb_mode_active() or _SKIP_DR_TIMESTAMP_VALIDATION:
         return
-    if _hammerdb_oltp_started:
+    if _hammerdb_oltp_started and not force:
         return
     with tempfile.TemporaryDirectory(prefix="hammerdb-oltp-check-") as raw:
-        _wait_until_hammerdb_oltp_ready(Path(raw))
+        try:
+            _wait_until_hammerdb_oltp_ready(Path(raw))
+        except pytest.fail.Exception as exc:
+            if _hammerdb_oltp_started:
+                raise
+            pytest.fail(
+                f"{exc}\nRun test_hammerdb_oltp_ready_before_dr first, or "
+                "./scripts/dr-validation/start-hammerdb-load-incluster.sh."
+            )
 
 
 @pytest.fixture(scope="module")

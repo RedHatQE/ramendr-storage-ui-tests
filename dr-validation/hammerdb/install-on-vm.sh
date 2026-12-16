@@ -450,6 +450,23 @@ RestartSec=15
 WantedBy=multi-user.target
 EOF
 
+sudo tee /etc/systemd/system/ramendr-dr-hammerdb-build.service >/dev/null <<EOF
+[Unit]
+Description=RamenDR HammerDB TPC-C schema build
+After=ramendr-postgresql.service
+Requires=ramendr-postgresql.service
+
+[Service]
+Type=oneshot
+User=cloud-user
+Group=cloud-user
+Environment=TMPDIR=${HAMMERDB_STATE_DIR}/tmp
+Environment="DR_VALIDATION_HAMMERDB_STATE_DIR=${HAMMERDB_STATE_DIR}"
+EnvironmentFile=-${ENV_FILE}
+ExecStart=/usr/local/bin/ramendr-hammerdb-autopilot --build-only
+TimeoutStartSec=600
+EOF
+
 if ! tpcc_schema_populated; then
   echo "Resetting HammerDB TPC-C database (missing or empty schema)..."
   sudo rm -f "${HAMMERDB_STATE_DIR}/schema-built"
@@ -468,12 +485,12 @@ stop_hammerdb_writer_units() {
 }
 
 sudo systemctl daemon-reload
-# Schema is built by a one-shot autopilot start. Do not enable writers for boot;
+# Schema is built by a separate build-only unit. Do not enable writers for boot;
 # sanity (or start-hammerdb-load-incluster.sh) starts OLTP later.
 if ! tpcc_schema_populated; then
   echo "Starting HammerDB autopilot once to build TPC-C schema..."
-  sudo systemctl start ramendr-dr-hammerdb.service
   trap stop_hammerdb_writer_units EXIT
+  sudo systemctl start ramendr-dr-hammerdb-build.service
   echo "Waiting for HammerDB TPC-C schema build to finish (up to 10 min)..."
   schema_ready=0
   for _ in $(seq 1 60); do
@@ -487,11 +504,10 @@ if ! tpcc_schema_populated; then
   done
   if [[ "$schema_ready" -ne 1 ]]; then
     echo "ERROR: HammerDB TPC-C schema build incomplete ($(tpcc_schema_count_summary); need warehouse>=1 district>=10 customer>=3000 stock>=100000 item>=100000, all five TPC-C procedures and schema-built marker)"
-    sudo journalctl -u ramendr-dr-hammerdb.service --no-pager -n 40 || true
+    sudo journalctl -u ramendr-dr-hammerdb-build.service --no-pager -n 40 || true
     stop_hammerdb_writer_units
     exit 1
   fi
-  sudo systemctl stop ramendr-dr-hammerdb.service 2>/dev/null || true
 else
   echo "HammerDB TPC-C schema already populated; not starting autopilot."
 fi

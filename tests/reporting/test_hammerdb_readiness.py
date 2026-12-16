@@ -64,3 +64,56 @@ def test_sanity_requires_two_growing_samples_for_every_vm(
         sanity._wait_until_hammerdb_oltp_ready(tmp_path / "samples")
         assert len(calls) == 2
     assert len(calls) >= 2
+
+
+def test_forced_readiness_rechecks_writers_started_before_failover(monkeypatch):
+    monkeypatch.setattr(sanity, "hammerdb_mode_active", lambda: True)
+    monkeypatch.setattr(sanity, "_SKIP_DR_TIMESTAMP_VALIDATION", False)
+    monkeypatch.setattr(sanity, "_hammerdb_oltp_started", True)
+    calls = []
+    monkeypatch.setattr(sanity, "_wait_until_hammerdb_oltp_ready", calls.append)
+    sanity._require_hammerdb_oltp_recording()
+    assert not calls
+    sanity._require_hammerdb_oltp_recording(force=True)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_relocate_rechecks_growth_before_capturing_baseline(monkeypatch, frozen):
+    monkeypatch.setenv("DR_VALIDATION_MODE", "hammerdb")
+    monkeypatch.setattr(sanity, "hammerdb_mode_active", lambda: True)
+    monkeypatch.setattr(sanity, "_SKIP_DR_TIMESTAMP_VALIDATION", False)
+    monkeypatch.setattr(sanity, "_hammerdb_oltp_started", True)
+    calls = []
+
+    def wait(path):
+        calls.append("growth")
+        if frozen:
+            pytest.fail("TPC-C counters did not grow after failover")
+
+    def capture(*args, **kwargs):
+        calls.append("baseline")
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(sanity, "_wait_until_hammerdb_oltp_ready", wait)
+    monkeypatch.setattr(sanity.subprocess, "run", capture)
+    if frozen:
+        with pytest.raises(pytest.fail.Exception, match="did not grow"):
+            sanity._save_hammerdb_baseline_snapshot(phase="relocate")
+        assert calls == ["growth"]
+    else:
+        sanity._save_hammerdb_baseline_snapshot(phase="relocate")
+        assert calls == ["growth", "baseline"]
+
+
+def test_readiness_failure_keeps_manual_start_hint(monkeypatch):
+    monkeypatch.setattr(sanity, "hammerdb_mode_active", lambda: True)
+    monkeypatch.setattr(sanity, "_SKIP_DR_TIMESTAMP_VALIDATION", False)
+    monkeypatch.setattr(sanity, "_hammerdb_oltp_started", False)
+
+    def wait(path):
+        pytest.fail("TPC-C counters did not grow")
+
+    monkeypatch.setattr(sanity, "_wait_until_hammerdb_oltp_ready", wait)
+    with pytest.raises(pytest.fail.Exception, match="start-hammerdb-load-incluster.sh"):
+        sanity._require_hammerdb_oltp_recording()
