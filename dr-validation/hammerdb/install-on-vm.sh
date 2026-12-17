@@ -9,6 +9,7 @@ source "${SCRIPT_DIR}/lib/ensure-data-disk-linux.sh"
 
 REPO_ROOT="${REPO_ROOT:-/tmp/ramendr-dr-validation-install}"
 DATA_ROOT="${DR_VALIDATION_DATA_ROOT:-/var/lib/ramendr-dr-validation}"
+HAMMERDB_STATE_DIR="${DR_VALIDATION_HAMMERDB_STATE_DIR:-${DATA_ROOT}/hammerdb}"
 DATA_DISK_MOUNT="${DR_VALIDATION_DATA_DISK_MOUNT:-/mnt/ramendr-data}"
 OS_TABLESPACE_NAME="${DR_VALIDATION_OS_TABLESPACE:-ramendr_os}"
 OS_TABLESPACE_DIR="${DR_VALIDATION_OS_TABLESPACE_DIR:-${DATA_ROOT}/postgres/os-tablespace}"
@@ -20,6 +21,10 @@ HAMMERDB_VERSION="${HAMMERDB_VERSION:-5.0}"
 HAMMERDB_INSTALL_ROOT="${HAMMERDB_INSTALL_ROOT:-/opt/hammerdb}"
 HAMMERDB_HOME="${HAMMERDB_INSTALL_ROOT}/current"
 WAREHOUSES="${DR_VALIDATION_HAMMERDB_WAREHOUSES:-1}"
+if [[ ! "$WAREHOUSES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: WAREHOUSES must be a positive integer" >&2
+  exit 1
+fi
 PG_DATABASE="${DR_VALIDATION_PG_DATABASE:-tpcc}"
 PG_USER="${DR_VALIDATION_PG_USER:-hammerdb}"
 PG_PASSWORD="${DR_VALIDATION_PG_PASSWORD:-hammerdb}"
@@ -63,27 +68,29 @@ tpcc_table_exists() {
   [[ "${count:-0}" -ge 1 ]]
 }
 
-# Same min>0 thresholds as ramendr_dr_validation.tpcc_schema.TPCC_MIN_ROW_COUNTS.
-# Tables exist (and warehouse has a row) after CREATING TPCC TABLES / Loading
-# Warehouse — before customer/stock finish. Stopping autopilot on that race
-# leaves customer=0 and fails schema-only status.
-# Zero-min tables (orders/order_line/new_order/history) must still exist:
-# COUNT(*) returns 0 for a missing table, which would skip rebuild.
+# Match run-autopilot.sh's completed-build thresholds for the requested scale.
+# The five transaction procedures must also exist before accepting the schema.
 tpcc_schema_populated() {
-  local table warehouse district customer stock item
+  local table minimum count procedures
+  [[ "$WAREHOUSES" =~ ^[1-9][0-9]*$ ]] || return 1
   for table in warehouse district customer stock item orders order_line new_order history; do
     tpcc_table_exists "$table" || return 1
+    case "$table" in
+      warehouse) minimum="$WAREHOUSES" ;;
+      district) minimum=$((10 * WAREHOUSES)) ;;
+      customer|orders|history) minimum=$((30000 * WAREHOUSES)) ;;
+      stock) minimum=$((100000 * WAREHOUSES)) ;;
+      item) minimum=100000 ;;
+      order_line) minimum=$((150000 * WAREHOUSES)) ;;
+      new_order) minimum=0 ;;
+    esac
+    count="$(tpcc_table_row_count "$table")"
+    [[ "${count:-0}" -ge "$minimum" ]] || return 1
   done
-  warehouse="$(tpcc_table_row_count warehouse)"
-  district="$(tpcc_table_row_count district)"
-  customer="$(tpcc_table_row_count customer)"
-  stock="$(tpcc_table_row_count stock)"
-  item="$(tpcc_table_row_count item)"
-  [[ "${warehouse:-0}" -ge 1 ]] || return 1
-  [[ "${district:-0}" -ge 10 ]] || return 1
-  [[ "${customer:-0}" -ge 3000 ]] || return 1
-  [[ "${stock:-0}" -ge 100000 ]] || return 1
-  [[ "${item:-0}" -ge 100000 ]] || return 1
+  procedures="$(sudo -u postgres "$PSQL" -d "$PG_DATABASE" -Atqc \
+    "SELECT COUNT(DISTINCT p.proname) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind='p' AND p.proname IN ('neword','payment','delivery','ostat','slev');" \
+    2>/dev/null || echo 0)"
+  [[ "${procedures:-0}" -eq 5 ]] || return 1
 }
 
 tpcc_schema_count_summary() {
@@ -99,9 +106,9 @@ echo "=== RamenDR HammerDB install (PostgreSQL) ==="
 
 ensure_dr_validation_data_disk
 
-sudo install -m 0755 -d "$DATA_ROOT/postgres" "$ENV_DIR" "${DATA_ROOT}/hammerdb" "${DATA_ROOT}/hammerdb/tmp"
+sudo install -m 0755 -d "$DATA_ROOT/postgres" "$ENV_DIR" "$HAMMERDB_STATE_DIR" "${HAMMERDB_STATE_DIR}/tmp"
 sudo install -m 0755 -d "${DATA_DISK_MOUNT}/postgres"
-sudo chown -R cloud-user:cloud-user "${DATA_ROOT}/hammerdb" || true
+sudo chown -R cloud-user:cloud-user "$HAMMERDB_STATE_DIR" || true
 
 dnf_rhel_repos_enabled() {
   sudo dnf repolist enabled 2>/dev/null | grep -qE 'rhel-|codeready|baseos|appstream'
@@ -384,6 +391,7 @@ DR_VALIDATION_PG_SCHEMA=public
 DR_VALIDATION_PG_AUDIT_TABLE=dr_validation_audit
 DR_VALIDATION_HAMMERDB_WAREHOUSES=${WAREHOUSES}
 DR_VALIDATION_HAMMERDB_HOME=${HAMMERDB_HOME}
+DR_VALIDATION_HAMMERDB_STATE_DIR="${HAMMERDB_STATE_DIR}"
 DR_VALIDATION_PG_LIB_DIR=${PG_HOME}/lib
 DR_VALIDATION_DATA_DISK_MOUNT=${DATA_DISK_MOUNT}
 DR_VALIDATION_PGDATA=${PGDATA}
@@ -433,7 +441,8 @@ Requires=ramendr-postgresql.service
 Type=simple
 User=cloud-user
 Group=cloud-user
-Environment=TMPDIR=${DATA_ROOT}/hammerdb/tmp
+Environment=TMPDIR=${HAMMERDB_STATE_DIR}/tmp
+Environment="DR_VALIDATION_HAMMERDB_STATE_DIR=${HAMMERDB_STATE_DIR}"
 EnvironmentFile=-${ENV_FILE}
 ExecStart=/usr/local/bin/ramendr-hammerdb-autopilot
 Restart=always
@@ -443,9 +452,26 @@ RestartSec=15
 WantedBy=multi-user.target
 EOF
 
+sudo tee /etc/systemd/system/ramendr-dr-hammerdb-build.service >/dev/null <<EOF
+[Unit]
+Description=RamenDR HammerDB TPC-C schema build
+After=ramendr-postgresql.service
+Requires=ramendr-postgresql.service
+
+[Service]
+Type=oneshot
+User=cloud-user
+Group=cloud-user
+Environment=TMPDIR=${HAMMERDB_STATE_DIR}/tmp
+Environment="DR_VALIDATION_HAMMERDB_STATE_DIR=${HAMMERDB_STATE_DIR}"
+EnvironmentFile=-${ENV_FILE}
+ExecStart=/usr/local/bin/ramendr-hammerdb-autopilot --build-only
+TimeoutStartSec=600
+EOF
+
 if ! tpcc_schema_populated; then
   echo "Resetting HammerDB TPC-C database (missing or empty schema)..."
-  sudo rm -f "${DATA_ROOT}/hammerdb/schema-built"
+  sudo rm -f "${HAMMERDB_STATE_DIR}/schema-built"
   sudo systemctl stop ramendr-dr-hammerdb.service ramendr-dr-db-audit.service 2>/dev/null || true
   sudo -u postgres "$PSQL" -v ON_ERROR_STOP=1 <<SQL
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$(pg_quote_literal "$PG_DATABASE") AND pid <> pg_backend_pid();
@@ -461,28 +487,24 @@ stop_hammerdb_writer_units() {
 }
 
 sudo systemctl daemon-reload
-# Schema is built by a one-shot autopilot start. Do not enable writers for boot;
+# Schema is built by a separate build-only unit. Do not enable writers for boot;
 # sanity (or start-hammerdb-load-incluster.sh) starts OLTP later.
 if ! tpcc_schema_populated; then
   echo "Starting HammerDB autopilot once to build TPC-C schema..."
-  sudo systemctl start ramendr-dr-hammerdb.service
   trap stop_hammerdb_writer_units EXIT
-  echo "Waiting for HammerDB TPC-C schema build to finish (up to 10 min)..."
-  schema_ready=0
-  for _ in $(seq 1 60); do
-    if tpcc_schema_populated; then
-      schema_ready=1
-      break
-    fi
-    sleep 10
-  done
-  if [[ "$schema_ready" -ne 1 ]]; then
-    echo "ERROR: HammerDB TPC-C schema not populated ($(tpcc_schema_count_summary); need warehouse>=1 district>=10 customer>=3000 stock>=100000 item>=100000)"
-    sudo journalctl -u ramendr-dr-hammerdb.service --no-pager -n 40 || true
+  # Type=oneshot waits for completion, including the unit's 600s timeout.
+  if ! sudo systemctl start ramendr-dr-hammerdb-build.service; then
+    echo "ERROR: HammerDB TPC-C schema build failed ($(tpcc_schema_count_summary))"
+    sudo journalctl -u ramendr-dr-hammerdb-build.service --no-pager -n 40 || true
     stop_hammerdb_writer_units
     exit 1
   fi
-  sudo systemctl stop ramendr-dr-hammerdb.service 2>/dev/null || true
+  if [[ ! -f "${HAMMERDB_STATE_DIR}/schema-built" ]] || ! tpcc_schema_populated; then
+    echo "ERROR: HammerDB TPC-C schema build incomplete ($(tpcc_schema_count_summary); need a complete ${WAREHOUSES}-warehouse schema, all five TPC-C procedures and schema-built marker)"
+    sudo journalctl -u ramendr-dr-hammerdb-build.service --no-pager -n 40 || true
+    stop_hammerdb_writer_units
+    exit 1
+  fi
 else
   echo "HammerDB TPC-C schema already populated; not starting autopilot."
 fi

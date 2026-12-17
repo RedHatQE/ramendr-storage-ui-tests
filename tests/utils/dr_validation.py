@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -46,6 +47,56 @@ def hub_env(kubeconfig: str) -> dict[str, str]:
     env = os.environ.copy()
     env["KUBECONFIG"] = kubeconfig
     return env
+
+
+_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
+
+
+def parse_duration_seconds(raw: str) -> float | None:
+    """Parse a Kubernetes duration string (``5m``, ``120s``, ``1h30m``).
+
+    Returns ``None`` when *raw* is empty or not a valid duration.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return float(raw)
+    units = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+    parts = _DURATION_RE.findall(raw)
+    if not parts or "".join(num + unit for num, unit in parts) != raw:
+        return None
+    return sum(float(num) * units[unit] for num, unit in parts)
+
+
+def drpolicy_interval_seconds(
+    *, kubeconfig: str, policy_name: str, timeout: float = 20.0
+) -> float | None:
+    """Read ``spec.schedulingInterval`` from *policy_name* on the hub.
+
+    The DRPolicy is the source of truth for the expected RPO (``5m`` -> 300 s).
+    Returns ``None`` when the policy cannot be read or has no parsable interval.
+    """
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "oc",
+                "get",
+                "drpolicy",
+                policy_name,
+                "--output=jsonpath={.spec.schedulingInterval}",
+            ],
+            env=hub_env(kubeconfig),
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return parse_duration_seconds(result.stdout)
 
 
 def _parse_utc(ts: str) -> datetime:
@@ -231,20 +282,71 @@ def assert_hammerdb_snapshot_ready(
 
 
 def assert_all_hammerdb_snapshots_ready(
-    snapshot_dir: Path, *, max_age_sec: float | None = None
+    snapshot_dir: Path,
+    *,
+    previous_snapshot_dir: Path | None = None,
+    max_age_sec: float | None = None,
 ) -> None:
-    """Validate every edge-VM HammerDB snapshot under ``snapshot_dir``.
+    """Require existing readiness checks and TPC-C growth on every VM.
 
-    Iterates all ``*.db-snapshot.json`` files and applies the same per-VM checks as
-    ``assert_hammerdb_snapshot_ready`` (audit trail + ``TPCC_MIN_ROW_COUNTS``:
-    customer >= 3000, warehouse >= 1, item >= 100_000, etc.). Thresholds are
-    identical for PostgreSQL and SQL Server backends.
+    A fresh audit does not prove OLTP is working. Require two collections of
+    the same VM set, with every backend-specific transaction counter advancing.
     """
 
     def check(snapshot: dict) -> None:
         assert_hammerdb_snapshot_ready(snapshot, max_age_sec=max_age_sec)
 
     _assert_all_hammerdb_snapshots(snapshot_dir, check)
+    assert previous_snapshot_dir is not None, (
+        "TPC-C progress requires two snapshots; collect a second sample"
+    )
+    # Only the latest sample needs a fresh audit; an older sample still proves
+    # growth even if collecting the next sample took longer than max_age_sec.
+    _assert_all_hammerdb_snapshots(
+        previous_snapshot_dir, assert_hammerdb_snapshot_ready
+    )
+    previous = load_all_hammerdb_snapshots(previous_snapshot_dir)
+    current = load_all_hammerdb_snapshots(snapshot_dir)
+    assert current.keys() == previous.keys(), (
+        "TPC-C progress requires the same VM set in both snapshots: "
+        f"previous={sorted(previous)}, current={sorted(current)}"
+    )
+    failures: list[str] = []
+    for vm_name, snapshot in sorted(current.items()):
+        try:
+            assert_hammerdb_tpcc_advanced(previous[vm_name], snapshot)
+        except AssertionError as exc:
+            failures.append(f"{vm_name} ({snapshot.get('database_backend')}): {exc}")
+    assert not failures, "HammerDB TPC-C progress validation failed:\n" + "\n".join(
+        f"  - {item}" for item in failures
+    )
+
+
+def assert_hammerdb_tpcc_advanced(previous: dict, current: dict) -> None:
+    """Reject frozen, decreasing, missing or incomparable TPC-C counters."""
+    backend = current.get("database_backend")
+    counters = {
+        "postgres": ("orders", "history", "order_line"),
+        "mssql": ("orders", "history"),
+    }
+    assert backend in counters, f"Unsupported database backend: {backend!r}"
+    assert previous.get("database_backend") == backend, "Database backend changed"
+    try:
+        before_time = _parse_utc(previous["collected_at_utc"])
+        after_time = _parse_utc(current["collected_at_utc"])
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise AssertionError(
+            "TPC-C progress needs valid collection timestamps"
+        ) from exc
+    assert after_time > before_time, "TPC-C progress needs a newer snapshot"
+    before = previous.get("tpcc") or {}
+    after = current.get("tpcc") or {}
+    failures = []
+    for counter in counters[backend]:
+        first, last = before.get(counter), after.get(counter)
+        if type(first) is not int or type(last) is not int or last <= first:
+            failures.append(f"{counter}: {first!r} -> {last!r} (must increase)")
+    assert not failures, "; ".join(failures)
 
 
 def assert_all_hammerdb_snapshots_schema_present(snapshot_dir: Path) -> None:

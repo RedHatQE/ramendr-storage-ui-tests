@@ -1,0 +1,381 @@
+"""Recovery safety and deadline regressions, with no UI/cluster access."""
+
+import json
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from tests.ui.sanity import test_sanity as s
+
+
+@pytest.fixture
+def recovery(monkeypatch):
+    clock = [0.0]
+    calls = []
+    ui_reads = []
+    monkeypatch.setattr(s.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(s, "_STUCK_PVC_NO_PROGRESS_SECONDS", 2)
+    monkeypatch.setattr(s, "_STUCK_PVC_EVAL_INTERVAL_SECONDS", 2)
+    monkeypatch.setattr(s, "_PRESERVE_REPLICAS", False)
+    monkeypatch.setattr(s, "_STUCK_PVC_FALLBACK_ENABLED", True)
+    monkeypatch.setattr(s, "_FULL_WIPE_ON_STUCK_VRG", True)
+    monkeypatch.setattr(s, "_list_gitops_vm_names", lambda *a, **kw: [])
+    monkeypatch.setattr(s, "_try_full_wipe_for_stuck_vrg", lambda *a, **kw: False)
+    monkeypatch.setattr(s, "_full_wipe_if_workload_gone", lambda *a, **kw: False)
+    monkeypatch.setattr(s, "_list_stuck_pvcs_on_non_primary", lambda **kw: [])
+    monkeypatch.setattr(
+        s, "_run_cleanup_non_primary_cluster", lambda **kw: calls.append((clock[0], kw))
+    )
+
+    def backend(**kw):
+        assert kw.get("deadline", 100) > clock[0]
+        return dict(
+            phase="FailingOver",
+            progression="Completed" if clock[0] >= 6 else "WaitOnUserToCleanUp",
+            protected="False",
+            protected_reason="Progressing",
+            protected_message="volumes not ready",
+        )
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", backend)
+
+    def ui(name):
+        ui_reads.append(clock[0])
+        return {"status": "Progressing", "cluster": "ocp-secondary"}
+
+    page = SimpleNamespace(
+        page=SimpleNamespace(
+            wait_for_timeout=lambda ms: clock.__setitem__(0, clock[0] + ms / 1000)
+        ),
+        get_drpc_state=ui,
+        is_protection_error_status=lambda status: False,
+    )
+    return clock, calls, ui_reads, page, backend
+
+
+def _release(page, seconds=8):
+    s._wait_for_failover_cleanup_release(
+        page,
+        "test",
+        non_primary_kubeconfig="fake",
+        timeout_ms=seconds * 1000,
+        poll_interval_ms=1000,
+    )
+
+
+def test_backend_progress_never_requires_a_ui_read(recovery):
+    _, calls, ui_reads, page, _ = recovery
+    page.get_drpc_state = lambda name: pytest.fail("UI must not block backend progress")
+    _release(page)
+    assert len(calls) == 1 and calls[0][1]["skip_pvcs"] is True
+    assert ui_reads == []
+
+
+def test_unavailable_ui_is_retried_for_unknown_backend(recovery, monkeypatch):
+    clock, calls, reads, page, backend = recovery
+
+    def read(**kw):
+        data = backend(**kw)
+        data["progression"] = "Completed" if clock[0] >= 2 else "Reconciling"
+        return data
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+
+    def unavailable(name):
+        reads.append(clock[0])
+        raise AssertionError("table reloading")
+
+    page.get_drpc_state = unavailable
+    _release(page)
+    assert reads == [0, 1] and calls == []
+
+
+def test_cleanup_no_longer_required_clears_stall(recovery, monkeypatch):
+    clock, calls, _, page, backend = recovery
+
+    def read(**kw):
+        data = backend(**kw)
+        if 1 <= clock[0] < 6:
+            data["progression"] = "Reconciling"
+        return data
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        lambda *a, **kw: pytest.fail("not a cleanup stall"),
+    )
+    _release(page)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("field", ["progression", "protected_message"])
+def test_release_resets_stall_on_backend_progress(recovery, monkeypatch, field):
+    clock, _, _, page, backend = recovery
+    wipes = []
+
+    def read(**kw):
+        data = backend(**kw)
+        if clock[0] >= 1 and clock[0] < 6:
+            data[field] = "CleaningUp" if field == "progression" else "new volume step"
+        return data
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        lambda *a, **kw: wipes.append(clock[0]) or True,
+    )
+    _release(page)
+    assert wipes == [3]
+
+
+def test_empty_classification_is_retried_but_deletion_is_one_shot(
+    recovery, monkeypatch
+):
+    clock, calls, _, page, _ = recovery
+    classifications = []
+
+    def classify(**kw):
+        assert kw["deadline"] > clock[0]
+        classifications.append(clock[0])
+        return [] if len(classifications) == 1 else ["late-claim"]
+
+    monkeypatch.setattr(s, "_list_stuck_pvcs_on_non_primary", classify)
+    _release(page)
+    assert classifications == [2, 4]
+    assert [t for t, kw in calls if kw.get("cleanup_stuck_pvcs")] == [4]
+
+
+def test_target_blocker_prevents_every_source_wipe(recovery, monkeypatch):
+    _, calls, _, page, backend = recovery
+    monkeypatch.setattr(
+        s,
+        "_get_drpc_protected_condition",
+        lambda **kw: {
+            **backend(**kw),
+            "protected_message": "Kube objects are not protected",
+        },
+    )
+    for helper in (
+        "_try_full_wipe_for_stuck_vrg",
+        "_full_wipe_if_workload_gone",
+        "_list_stuck_pvcs_on_non_primary",
+    ):
+        monkeypatch.setattr(
+            s,
+            helper,
+            lambda *a, **kw: pytest.fail("target blocker must exclude source recovery"),
+        )
+    _release(page)
+    assert len(calls) == 1 and calls[0][1]["skip_pvcs"]
+
+
+def test_release_reports_last_state_without_post_deadline_reads(recovery, monkeypatch):
+    clock, calls, _, page, backend = recovery
+    reads = []
+
+    def read(**kw):
+        reads.append(clock[0])
+        return backend(**kw)
+
+    def cleanup(**kw):
+        assert kw["deadline"] == 1
+        clock[0] = 1
+        raise s._ReleaseDeadlineExpired()
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    monkeypatch.setattr(s, "_run_cleanup_non_primary_cluster", cleanup)
+    with pytest.raises(
+        pytest.fail.Exception, match="Last observed backend=.*WaitOnUserToCleanUp"
+    ):
+        _release(page, 1)
+    assert reads == [0]
+
+
+@pytest.mark.parametrize(
+    "helper,args,output",
+    [
+        ("_get_drpc_protected_condition", (), {"status": {}}),
+        ("_list_gitops_vm_names", ("fake",), {"items": []}),
+        ("_count_virt_launcher_pods", ("fake",), None),
+        ("_non_primary_vrg_demotion_stuck", ("fake", "test"), {"status": {}}),
+        ("_list_stuck_pvcs_on_non_primary", (), None),
+    ],
+)
+def test_backend_operations_use_remaining_deadline(
+    recovery, monkeypatch, helper, args, output
+):
+    # Restore the real helper where the fixture supplied a recovery stub.
+
+    # Functions patched by the fixture retain the original implementation in
+    # the class/module globals saved before fixture setup below.
+    original = ORIGINAL_HELPERS[helper]
+    clock = recovery[0]
+    clock[0] = 9
+    monkeypatch.setattr(s, "_gitops_workload_gone", lambda *a, **kw: True)
+    timeouts = []
+
+    def run(*a, **kw):
+        timeouts.append(kw["timeout"])
+        return subprocess.CompletedProcess(
+            [], 0, "" if output is None else json.dumps(output), ""
+        )
+
+    monkeypatch.setattr(s.subprocess, "run", run)
+    original(*args, deadline=10)
+    assert timeouts == [1]
+
+
+ORIGINAL_HELPERS = {
+    name: getattr(s, name)
+    for name in (
+        "_get_drpc_protected_condition",
+        "_list_gitops_vm_names",
+        "_count_virt_launcher_pods",
+        "_non_primary_vrg_demotion_stuck",
+        "_list_stuck_pvcs_on_non_primary",
+        "_full_wipe_if_workload_gone",
+        "_try_full_wipe_for_stuck_vrg",
+        "_run_cleanup_non_primary_cluster",
+    )
+}
+
+
+def test_cleanup_timeout_kills_process_group(recovery, monkeypatch):
+    clock = recovery[0]
+    clock[0] = 9
+    timeouts = []
+    killed = []
+
+    class Process:
+        pid = 123
+        returncode = -9
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def communicate(self, **kw):
+            if "timeout" in kw:
+                timeouts.append(kw["timeout"])
+                raise subprocess.TimeoutExpired("mock", kw["timeout"])
+            return "", ""
+
+    def popen(*a, **kw):
+        assert kw["start_new_session"] is True
+        return Process()
+
+    monkeypatch.setattr(s.subprocess, "Popen", popen)
+    monkeypatch.setattr(s.os, "killpg", lambda *a: killed.append(a))
+    with pytest.raises(s._ReleaseDeadlineExpired):
+        ORIGINAL_HELPERS["_run_cleanup_non_primary_cluster"](
+            skip_pvcs=True, deadline=10
+        )
+    assert timeouts == [1] and killed == [(123, s.signal.SIGKILL)]
+
+
+def test_shared_preservation_control_gates_all_full_wipes(recovery, monkeypatch):
+    monkeypatch.setattr(s, "_PRESERVE_REPLICAS", True)
+    monkeypatch.setattr(
+        s,
+        "_gitops_workload_gone",
+        lambda *a, **kw: pytest.fail("must gate before reads"),
+    )
+    assert ORIGINAL_HELPERS["_full_wipe_if_workload_gone"]("fake") is False
+    assert ORIGINAL_HELPERS["_try_full_wipe_for_stuck_vrg"]("fake", "test") is False
+    cmds = []
+    monkeypatch.setattr(
+        s.subprocess,
+        "run",
+        lambda cmd, **kw: (
+            cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        ),
+    )
+    ORIGINAL_HELPERS["_run_cleanup_non_primary_cluster"](cleanup_stuck_pvcs=True)
+    assert "--skip-pvcs" in cmds[0][-1] and "--cleanup-stuck-pvcs" not in cmds[0][-1]
+
+
+@pytest.mark.parametrize("field", ["progression", "protected_message"])
+def test_health_fallback_waits_full_window_after_protection_progress(
+    recovery, monkeypatch, field
+):
+    clock, calls, _, page, _ = recovery
+    monkeypatch.setattr(s, "_STUCK_PVC_NO_PROGRESS_SECONDS", 60)
+    monkeypatch.setattr(s, "_gitops_workload_gone", lambda *a, **kw: True)
+    monkeypatch.setattr(s, "_list_stuck_pvcs_on_non_primary", lambda **kw: ["claim"])
+
+    def ui(name):
+        return {
+            "status": "Healthy" if clock[0] >= 120 else "Recovering",
+            "cluster": "ocp-secondary",
+        }
+
+    def backend(**kw):
+        return {
+            "phase": "FailedOver",
+            "progression": ("new step" if clock[0] >= 30 else "old step")
+            if field == "progression"
+            else "same",
+            "protected": "True" if clock[0] >= 120 else "False",
+            "protected_reason": "Progressing",
+            "protected_message": ("new volume" if clock[0] >= 30 else "old volume")
+            if field == "protected_message"
+            else "volumes",
+        }
+
+    page.get_drpc_state = ui
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", backend)
+    s._wait_for_drpc_healthy_with_recovery(
+        page,
+        "test",
+        expected_cluster="ocp-secondary",
+        cleanup_skip_pvcs=True,
+        allow_stuck_pvc_cleanup=True,
+        timeout_ms=150000,
+    )
+    assert [t for t, kw in calls if kw.get("cleanup_stuck_pvcs")] == [90]
+
+
+@pytest.mark.parametrize("wait", ["health", "terminal"])
+def test_target_blocker_prevents_vrg_wipes_in_other_waits(recovery, monkeypatch, wait):
+    clock, _, _, page, _ = recovery
+    page.get_drpc_state = lambda name: {
+        "status": "Healthy" if clock[0] >= 90 else "WaitOnUserToCleanUp",
+        "cluster": "ocp-secondary",
+    }
+    monkeypatch.setattr(
+        s,
+        "_get_drpc_protected_condition",
+        lambda **kw: {
+            "phase": "FailedOver",
+            "progression": "WaitOnUserToCleanUp",
+            "protected": "True" if clock[0] >= 90 else "False",
+            "protected_reason": "Progressing",
+            "protected_message": "Kube objects not ready",
+        },
+    )
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        lambda *a, **kw: pytest.fail("target blocker must be checked first"),
+    )
+    if wait == "health":
+        s._wait_for_drpc_healthy_with_recovery(
+            page,
+            "test",
+            expected_cluster="ocp-secondary",
+            cleanup_skip_pvcs=True,
+            timeout_ms=120000,
+        )
+    else:
+        s._wait_for_failover_terminal_status(
+            page,
+            "test",
+            timeout_ms=120000,
+            poll_interval_ms=30000,
+            cleanup_grace_seconds=0,
+        )

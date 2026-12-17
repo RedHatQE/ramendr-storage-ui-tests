@@ -20,8 +20,8 @@ The entrypoint is `scripts/redeploy.sh`.
 
 **Upstream pinning (single fork, all variants):**
 
-- Local checkout and default pin: `elsapassaro/ramendr-starter-kit` branch `ocp-4.22-rhdr-ramen` at
-  `254260328e7e7ec661504b6c540cb02d956d534e` (upstream v1.3 + QE odf overrides; VIRTDR-281 RHDR build). Override with
+- Local checkout and default pin: `elsapassaro/ramendr-starter-kit` branch `odf-4.22.13-rc` at
+  `cf618b01ab203c5240a570848a452ea43f149464` (upstream v1.3 + QE odf overrides). Override with
   `UPSTREAM_REPO` / `UPSTREAM_REF` / `UPSTREAM_BRANCH`.
 - `redeploy.sh` patches `main.variant` and sets `byoc: true` in the local checkout. Preview RHDR
   (`rhdr-catalog`, `rhdr-multicluster-operator`, GitOps `extraObjects` IDMS) is already committed
@@ -30,7 +30,7 @@ The entrypoint is `scripts/redeploy.sh`.
   the fork branch commits the matching variant.
 
 Customizations (Windows edge VMs, additionalPvcDisks, byoc cluster names, ODF channel pins,
-cost-optimized values, RHDR Quay IDMS) live in the fork's `ocp-4.22-rhdr-ramen` branch under
+cost-optimized values, RHDR Quay IDMS) live in the fork's `odf-4.22.13-rc` branch under
 `overrides/` and values files. Partner BOMs live under `variants/<name>/` in the configured
 fork checkout. Local edits next to the checkout do not affect Argo CD.
 
@@ -76,5 +76,5 @@ Currently implemented in `tests/ui/`:
 
 Smoke tests expect the full mixed fleet (4 edge VMs) and validate Windows OS disk size (45 Gi)
 when `PATTERN_VARIANT=odf`. Partner variants skip those assertions and check S4
-`2m-drpolicy` (`drpartner-s4`) or the lack of S4/DRPolicy (`drpartner-minimal`). HammerDB smoke checks TPC-C **schema**
+`5m-novm` (`drpartner-s4`) or the lack of S4/DRPolicy (`drpartner-minimal`). HammerDB smoke checks TPC-C **schema**
 only; sanity starts OLTP after DRPC Healthy and stops writers on teardown.
