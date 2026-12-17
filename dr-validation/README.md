@@ -18,8 +18,10 @@ Set `DR_VALIDATION_MODE=timestamp` to use the original per-VM timestamp writer
    baseline and does **not** start OLTP.
 2. **Before DR (sanity)** — after `gitops-vm-protection` is Healthy, sanity starts
    autopilot + audit on every VM (`systemctl enable --now` / Windows AtStartup so both
-   resume after failover reboot), polls until the audit trail is live (~1 min), then
-   captures a fresh baseline immediately before Initiate. For manual DR:
+   resume after failover reboot), polls until the audit is fresh and two snapshots
+   show TPC-C growth on every VM (PostgreSQL: orders/history/order_line;
+   SQL Server: orders/history), then captures a fresh baseline immediately before
+   each Initiate (failover and relocate). For manual DR:
    `./scripts/dr-validation/start-hammerdb-load-incluster.sh`, then
    `./scripts/dr-validation/status-hammerdb.sh` (fresh audit on every VM), then
    `./scripts/dr-validation/save-db-baseline-snapshot.sh`.
@@ -30,6 +32,28 @@ Set `DR_VALIDATION_MODE=timestamp` to use the original per-VM timestamp writer
    Sanity **stops** the writers on teardown (pass, fail, or skip after start). Manual:
    `./scripts/dr-validation/stop-hammerdb-load-incluster.sh` (Linux `systemctl disable`
    and Windows drop the AtStartup trigger so a reboot does not resume OLTP).
+
+HammerDB mode uses a fixed pre-DR baseline at `.work/dr-validation-db/auto/latest`.
+`start-snapshot-daemon.sh` only seeds it if missing; it does not start a rolling
+HammerDB daemon. After an authorized database rebuild, capture a new baseline
+before any manual DR comparison. Sanity refreshes it immediately before Initiate.
+The baseline collector normally refreshes audit services on its selected targets;
+set `DR_VALIDATION_SKIP_AUDIT_REFRESH=1` for collection without service restarts.
+
+On Linux, the installer uses the separate `ramendr-dr-hammerdb-build.service`
+unit to run `ramendr-hammerdb-autopilot --build-only` and exit without starting
+OLTP. The continuous workload unit remains flagless. The wrapper verifies an
+existing schema before building and restores a missing completion marker when
+the schema is complete. It refuses to rebuild an incomplete, nonempty or
+unverifiable database; rerun the installer for an intentional database rebuild.
+Verification failures and invalid settings preserve an existing marker.
+Generated Tcl uses environment credentials and attempts to disable the jobs
+repository when those HammerDB internals are available.
+The wrapper rejects invalid warehouse/VU counts and verifies the populated tables
+and all five procedures before recording completion. `new_order` must exist but
+need not grow: delivery transactions drain this queue.
+Installer and wrapper share `DR_VALIDATION_HAMMERDB_STATE_DIR`, defaulting to
+`${DR_VALIDATION_DATA_ROOT:-/var/lib/ramendr-dr-validation}/hammerdb`.
 
 Do **not** `TRUNCATE`/`DELETE` TPC-C tables to reclaim space: post-DR compare treats
 row-count drops as data loss, and live TPC-C needs FK-consistent rows.

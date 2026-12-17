@@ -1979,6 +1979,7 @@ def _run_force_full_sanity_dr_flow(
             f"{state_before_relocate['status']!r}"
         )
 
+        _require_hammerdb_oltp_recording(force=True)
         drpc_page.open_relocate_dialog(drpc_name)
         drpc_page.assert_relocate_dialog_contents()
         _save_hammerdb_baseline_snapshot(phase="relocate")
@@ -2048,10 +2049,11 @@ def _require_ui_credentials():
 
 
 def _wait_until_hammerdb_oltp_ready(snapshot_root: Path) -> None:
-    """Poll snapshots until every VM has a fresh audit trail and populated TPC-C."""
+    """Poll until every VM passes readiness and advances TPC-C between samples."""
     deadline = time.monotonic() + _HAMMERDB_OLTP_SETTLE_TIMEOUT_SECONDS
     last_error = "HammerDB OLTP did not become ready (no snapshot collected yet)"
     attempt = 0
+    previous_snapshot_dir = None
     collect_cap = float(os.getenv("RAMENDR_DR_COLLECT_TIMEOUT_SECONDS", "600"))
     while True:
         remaining = deadline - time.monotonic()
@@ -2082,11 +2084,13 @@ def _wait_until_hammerdb_oltp_ready(snapshot_root: Path) -> None:
             try:
                 assert_all_hammerdb_snapshots_ready(
                     snapshot_dir,
+                    previous_snapshot_dir=previous_snapshot_dir,
                     max_age_sec=_HAMMERDB_OLTP_FRESHNESS_MAX_AGE_SECONDS,
                 )
                 return
             except AssertionError as exc:
                 last_error = str(exc)
+            previous_snapshot_dir = snapshot_dir
         else:
             last_error = (
                 f"snapshot collect failed:\n{collected.stdout}\n{collected.stderr}"
@@ -2101,34 +2105,21 @@ def _wait_until_hammerdb_oltp_ready(snapshot_root: Path) -> None:
     )
 
 
-def _require_hammerdb_oltp_recording() -> None:
+def _require_hammerdb_oltp_recording(*, force: bool = False) -> None:
     """Fail fast when the UI DR test runs without live HammerDB writers."""
     if not hammerdb_mode_active() or _SKIP_DR_TIMESTAMP_VALIDATION:
         return
-    if _hammerdb_oltp_started:
+    if _hammerdb_oltp_started and not force:
         return
     with tempfile.TemporaryDirectory(prefix="hammerdb-oltp-check-") as raw:
-        dest = Path(raw)
-        collected = collect_db_snapshot(
-            kubeconfig=HUB_KUBECONFIG,
-            out_dir=dest,
-            skip_audit_refresh=True,
-            status_only=True,
-        )
         try:
-            assert collected.returncode == 0, (
-                "Could not collect HammerDB snapshots to verify OLTP is recording.\n"
-                f"stdout:\n{collected.stdout}\n"
-                f"stderr:\n{collected.stderr}"
-            )
-            assert_all_hammerdb_snapshots_ready(
-                dest, max_age_sec=_HAMMERDB_OLTP_FRESHNESS_MAX_AGE_SECONDS
-            )
-        except AssertionError as exc:
+            _wait_until_hammerdb_oltp_ready(Path(raw))
+        except pytest.fail.Exception as exc:
+            if _hammerdb_oltp_started:
+                raise
             pytest.fail(
-                "HammerDB OLTP is not recording. Run test_hammerdb_oltp_ready_before_dr "
-                "first, or ./scripts/dr-validation/start-hammerdb-load-incluster.sh.\n"
-                f"{exc}"
+                f"{exc}\nRun test_hammerdb_oltp_ready_before_dr first, or "
+                "./scripts/dr-validation/start-hammerdb-load-incluster.sh."
             )
 
 
@@ -2483,6 +2474,7 @@ class TestUiSanity:
                 )
 
                 # --- Relocate from secondary back to primary ---
+                _require_hammerdb_oltp_recording(force=True)
                 drpc_page.open_relocate_dialog("gitops-vm-protection")
                 drpc_page.assert_relocate_dialog_contents()
                 _save_hammerdb_baseline_snapshot(phase="relocate")
