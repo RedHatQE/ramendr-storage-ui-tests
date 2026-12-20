@@ -62,7 +62,9 @@ set -euo pipefail
 #
 # Steps:
 # 1. Determine the non-primary cluster from the DRPC PlacementDecision (fallback:
-#    DRPC preferredCluster; override with a positional <cluster-name> argument).
+#    DRPC preferredCluster; positional <cluster-name> is a discovery fallback).
+#    --expected-cluster <name> rejects a different discovered target for both
+#    read-only classification and deletion before accessing the spoke.
 # 2. List VM-related resources directly from that cluster.
 # 3. Delete the workload (VirtualMachines/VMIs/Services/Routes/ExternalSecrets);
 #    with --skip-pvcs, VMs go with --cascade=orphan and the DVs/PVCs are kept.
@@ -97,10 +99,19 @@ SKIP_PVCS=0
 CLEANUP_STUCK_PVCS=0
 LIST_STUCK_PVCS=0
 CLUSTER_OVERRIDE=""
+EXPECTED_CLUSTER=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --yes | -y) AUTO_CONFIRM=yes; shift ;;
     --force) CLEANUP_FORCE=1; shift ;;
+    --expected-cluster)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "Error: --expected-cluster requires a cluster name" >&2
+        exit 1
+      fi
+      EXPECTED_CLUSTER="$2"
+      shift 2
+      ;;
     --skip-pvcs) SKIP_PVCS=1; shift ;;
     --cleanup-stuck-pvcs) CLEANUP_STUCK_PVCS=1; shift ;;
     --list-stuck-pvcs) LIST_STUCK_PVCS=1; shift ;;
@@ -266,6 +277,13 @@ else
       exit 1
     fi
   fi
+fi
+
+# Bind this invocation to the spoke whose workload/VRG the caller checked.
+# The positional argument remains a discovery fallback, never an override.
+if [[ -n "$EXPECTED_CLUSTER" && "$NON_PRIMARY_CLUSTER" != "$EXPECTED_CLUSTER" ]]; then
+  echo "Error: discovered cleanup target '$NON_PRIMARY_CLUSTER' differs from expected '$EXPECTED_CLUSTER'; refusing cleanup" >&2
+  exit 1
 fi
 
 echo ""

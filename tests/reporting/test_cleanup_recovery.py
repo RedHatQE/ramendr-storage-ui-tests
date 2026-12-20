@@ -60,6 +60,7 @@ def _release(page, seconds=8):
         page,
         "test",
         non_primary_kubeconfig="fake",
+        non_primary_cluster="ocp-primary",
         timeout_ms=seconds * 1000,
         poll_interval_ms=1000,
     )
@@ -225,7 +226,12 @@ def test_backend_operations_use_remaining_deadline(
         )
 
     monkeypatch.setattr(s.subprocess, "run", run)
-    original(*args, deadline=10)
+    extra = (
+        {"expected_source_cluster": "ocp-primary"}
+        if helper == "_list_stuck_pvcs_on_non_primary"
+        else {}
+    )
+    original(*args, deadline=10, **extra)
     assert timeouts == [1]
 
 
@@ -287,8 +293,18 @@ def test_shared_preservation_control_gates_all_full_wipes(recovery, monkeypatch)
         "_gitops_workload_gone",
         lambda *a, **kw: pytest.fail("must gate before reads"),
     )
-    assert ORIGINAL_HELPERS["_full_wipe_if_workload_gone"]("fake") is False
-    assert ORIGINAL_HELPERS["_try_full_wipe_for_stuck_vrg"]("fake", "test") is False
+    assert (
+        ORIGINAL_HELPERS["_full_wipe_if_workload_gone"](
+            "fake", expected_source_cluster="ocp-primary"
+        )
+        is False
+    )
+    assert (
+        ORIGINAL_HELPERS["_try_full_wipe_for_stuck_vrg"](
+            "fake", "test", expected_source_cluster="ocp-primary"
+        )
+        is False
+    )
     cmds = []
     monkeypatch.setattr(
         s.subprocess,
@@ -415,7 +431,12 @@ def test_generic_wipe_requires_explicit_opt_in(recovery, monkeypatch):
         "_gitops_workload_gone",
         lambda *a, **kw: pytest.fail("must gate before reads"),
     )
-    assert ORIGINAL_HELPERS["_full_wipe_if_workload_gone"]("fake") is False
+    assert (
+        ORIGINAL_HELPERS["_full_wipe_if_workload_gone"](
+            "fake", expected_source_cluster="ocp-primary"
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize("wait", ["release", "terminal"])
@@ -531,3 +552,205 @@ def test_backend_outage_expires_with_wait_diagnostics(recovery, monkeypatch, wai
                 page, "test", timeout_ms=3000, poll_interval_ms=1000
             )
     assert reads == [0, 1, 2]
+
+
+@pytest.fixture
+def relocate_recovery(recovery, monkeypatch):
+    clock, _, _, page, backend = recovery
+    page.get_drpc_state = lambda name: {
+        "status": "Healthy" if clock[0] >= 6 else "Action needed",
+        "cluster": "ocp-primary",
+    }
+
+    def read(**kw):
+        data = backend(**kw)
+        if clock[0] >= 6:
+            data.update(phase="Relocated", progression="Completed")
+        return data
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    return recovery
+
+
+def _relocate(page):
+    s._wait_for_relocate_secondary_cleared(
+        page, "test", timeout_ms=8000, poll_interval_ms=1000
+    )
+
+
+@pytest.mark.parametrize("targeted", [False, True])
+def test_relocate_stages_targeted_cleanup_then_narrow_vrg_wipe(
+    relocate_recovery, monkeypatch, targeted
+):
+    clock, calls, _, page, _ = relocate_recovery
+    monkeypatch.setattr(s, "_ALLOW_FULL_WIPE", False)
+    checked = []
+
+    def stuck(kubeconfig, drpc_name, **kw):
+        checked.append((kubeconfig, drpc_name))
+        return True
+
+    monkeypatch.setattr(s, "_non_primary_vrg_demotion_stuck", stuck)
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        ORIGINAL_HELPERS["_try_full_wipe_for_stuck_vrg"],
+    )
+    monkeypatch.setattr(
+        s,
+        "_full_wipe_if_workload_gone",
+        ORIGINAL_HELPERS["_full_wipe_if_workload_gone"],
+    )
+    classifications = []
+
+    def classify(**kw):
+        assert kw["expected_source_cluster"] == "ocp-secondary"
+        classifications.append(clock[0])
+        return ["claim"] if targeted else []
+
+    monkeypatch.setattr(s, "_list_stuck_pvcs_on_non_primary", classify)
+    _relocate(page)
+    assert classifications[0] == 2
+    assert [t for t, kw in calls if kw.get("cleanup_stuck_pvcs")] == (
+        [2] if targeted else []
+    )
+    assert [t for t, kw in calls if not kw["skip_pvcs"]] == [4]
+    assert all(kw["expected_source_cluster"] == "ocp-secondary" for _, kw in calls)
+    assert checked == [(s.SECONDARY_KUBECONFIG, "test")]
+
+
+@pytest.mark.parametrize("guard", ["preserve", "blocker", "workload"])
+def test_relocate_guards_prevent_classification_and_wipes(
+    relocate_recovery, monkeypatch, guard
+):
+    _, calls, _, page, backend = relocate_recovery
+    if guard == "preserve":
+        monkeypatch.setattr(s, "_PRESERVE_REPLICAS", True)
+    elif guard == "blocker":
+        monkeypatch.setattr(
+            s,
+            "_get_drpc_protected_condition",
+            lambda **kw: {
+                **backend(**kw),
+                "protected_message": "Kube objects not ready",
+            },
+        )
+    else:
+        monkeypatch.setattr(s, "_gitops_workload_gone", lambda *a, **kw: False)
+    for helper in (
+        "_list_stuck_pvcs_on_non_primary",
+        "_try_full_wipe_for_stuck_vrg",
+        "_full_wipe_if_workload_gone",
+    ):
+        monkeypatch.setattr(
+            s, helper, lambda *a, **kw: pytest.fail("guard must prevent recovery")
+        )
+    _relocate(page)
+    assert all(kw["skip_pvcs"] and not kw.get("cleanup_stuck_pvcs") for _, kw in calls)
+
+
+@pytest.mark.parametrize("field", ["progression", "protected_message"])
+def test_relocate_progress_resets_both_recovery_windows(
+    relocate_recovery, monkeypatch, field
+):
+    clock, calls, _, page, backend = relocate_recovery
+
+    def read(**kw):
+        data = backend(**kw)
+        if 3 <= clock[0] < 6:
+            data[field] = "CleaningUp" if field == "progression" else "new volume step"
+        return data
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        lambda *a, **kw: pytest.fail("progress must restart classification window"),
+    )
+    _relocate(page)
+    assert all(kw["skip_pvcs"] for _, kw in calls)
+
+
+@pytest.mark.parametrize("delay", [0, 1.5])
+@pytest.mark.parametrize("wait", ["release", "relocate"])
+def test_second_window_starts_after_classification_completes(
+    recovery, monkeypatch, delay, wait
+):
+    clock, calls, _, page, _ = recovery
+    if wait == "relocate":
+        page.get_drpc_state = lambda name: {
+            "status": "Healthy" if clock[0] >= 6 else "Action needed",
+            "cluster": "ocp-primary",
+        }
+    monkeypatch.setattr(s, "_STUCK_PVC_EVAL_INTERVAL_SECONDS", 1)
+    classified = []
+
+    def classify(**kw):
+        if not classified:
+            clock[0] += delay
+        classified.append(clock[0])
+        return []
+
+    monkeypatch.setattr(s, "_list_stuck_pvcs_on_non_primary", classify)
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        lambda *a, **kw: (
+            s._run_cleanup_non_primary_cluster(skip_pvcs=False, **kw) or True
+        ),
+    )
+    (_release if wait == "release" else _relocate)(page)
+    wipes = [t for t, kw in calls if not kw["skip_pvcs"]]
+    assert wipes == [classified[0] + 2]
+
+
+@pytest.mark.parametrize(
+    "helper,args",
+    [
+        ("_run_cleanup_non_primary_cluster", ()),
+        ("_full_wipe_if_workload_gone", ("fake",)),
+        ("_try_full_wipe_for_stuck_vrg", ("fake", "test")),
+        ("_list_stuck_pvcs_on_non_primary", ()),
+    ],
+)
+def test_real_recovery_invocations_bind_expected_source(
+    recovery, monkeypatch, helper, args
+):
+    monkeypatch.setattr(s, "_ALLOW_FULL_WIPE", True)
+    monkeypatch.setattr(s, "_non_primary_vrg_demotion_stuck", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        s,
+        "_run_cleanup_non_primary_cluster",
+        ORIGINAL_HELPERS["_run_cleanup_non_primary_cluster"],
+    )
+    cmds = []
+
+    def run(cmd, **kw):
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(s.subprocess, "run", run)
+    ORIGINAL_HELPERS[helper](*args, expected_source_cluster="ocp-primary")
+    cmd = (
+        cmds[0] if helper == "_list_stuck_pvcs_on_non_primary" else cmds[0][-1].split()
+    )
+    assert cmd[cmd.index("--expected-cluster") + 1] == "ocp-primary"
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_relocate_generic_wipe_stays_opt_in(relocate_recovery, monkeypatch, allow):
+    _, calls, _, page, _ = relocate_recovery
+    monkeypatch.setattr(s, "_ALLOW_FULL_WIPE", allow)
+    monkeypatch.setattr(s, "_non_primary_vrg_demotion_stuck", lambda *a, **kw: False)
+    for helper in ("_full_wipe_if_workload_gone", "_try_full_wipe_for_stuck_vrg"):
+        monkeypatch.setattr(s, helper, ORIGINAL_HELPERS[helper])
+    _relocate(page)
+    assert [t for t, kw in calls if not kw["skip_pvcs"]] == ([4] if allow else [])
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"skip_pvcs": True, "cleanup_stuck_pvcs": True}]
+)
+def test_destructive_cleanup_requires_source_identity(recovery, kwargs):
+    with pytest.raises(ValueError, match="expected_source_cluster"):
+        ORIGINAL_HELPERS["_run_cleanup_non_primary_cluster"](**kwargs)

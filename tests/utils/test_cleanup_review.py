@@ -37,6 +37,9 @@ def done(data=None, code=0):
     p.write_text(json.dumps(s))
     if data is not None: print(json.dumps(data) if not isinstance(data,str) else data)
     sys.exit(code)
+if a[:2] == ['get','placementdecision']: done(s.get('primary','ocp-primary'))
+if a[:2] == ['get','drplacementcontrol']: done('test-policy')
+if a[:2] == ['get','drpolicy']: done('ocp-primary ocp-secondary')
 if a[:2] == ['get','namespace']:
     done('namespace/gitops-vms' if s.get('namespace','present')=='present' else '',
          1 if s.get('namespace')=='unavailable' else 0)
@@ -249,3 +252,56 @@ def test_redeploy_network_gate_skips_only_destroy(profile, validate):
     r = subprocess.run(["bash", "-c", body], text=True, capture_output=True)
     assert ("CHECKED" in r.stdout) is validate
     assert f"missing={int(validate)}" in r.stdout
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [[], ["--skip-pvcs", "--cleanup-stuck-pvcs"], ["--skip-pvcs", "--list-stuck-pvcs"]],
+)
+@pytest.mark.parametrize(
+    "expected,success", [("ocp-secondary", True), ("ocp-primary", False)]
+)
+def test_discovery_must_match_expected_cluster_before_spoke_access(
+    shell, mode, expected, success
+):
+    state, _, env = shell
+    # Run real argument parsing and discovery, stopping before spoke access.
+    prefix = CLEANUP.read_text().split(
+        "# Function to get kubeconfig for a managed cluster", 1
+    )[0]
+    prefix = prefix.replace(
+        'source "${REPO_ROOT}/scripts/lib/drpc-guards.sh"',
+        "assert_safe_to_cleanup_non_primary() { :; }",
+    )
+    prefix = prefix.replace(
+        'WORK_DIR="/tmp/edge-gitops-vms-cleanup"', 'WORK_DIR="$TEST_DIR"'
+    )
+    script = Path(env["TEST_DIR"]) / "discover.sh"
+    script.write_text(prefix)
+    result = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--force",
+            "--yes",
+            *mode,
+            "--expected-cluster",
+            expected,
+            expected,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={**env, "KUBECONFIG": "unused"},
+    )
+    assert (result.returncode == 0) is success, result.stderr
+    if not success:
+        assert "differs from expected" in result.stderr
+    # Even the positional fallback cannot override a different discovered target.
+    calls = json.loads(state.read_text())["calls"]
+    assert all(
+        c[0] == "get"
+        and c[1]
+        in {"managedclusters", "placementdecision", "drplacementcontrol", "drpolicy"}
+        for c in calls
+    )

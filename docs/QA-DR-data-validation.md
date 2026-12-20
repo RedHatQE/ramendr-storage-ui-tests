@@ -110,6 +110,9 @@ Assert exit code `0` for PASS.
 - DRPC exists
 - DR progression is not mid-failover (e.g. not `FailingOver` / `Relocating`)
 - **PlacementDecision** shows the current primary (unless `--force`)
+- Sanity passes `--expected-cluster <source>` to classification and cleanup. If
+  discovery finds a different target, the script refuses before accessing the spoke,
+  including with `--force`. The positional cluster argument remains a fallback.
 
 Safe progressions include: `Completed`, `Deployed`, `Cleaning Up`, `WaitForUserToCleanUp`, etc.
 
@@ -148,9 +151,11 @@ are not ready”). `Unknown` additionally requires empty `protectedPVCs`; `Secon
 is the variant observed on 4.22.13-2 and may still track PVCs. Unrelated “not ready”
 messages do not match. The DRPC can remain in `WaitOnUserToCleanUp`.
 
-The sanity failover release wait first tries classified stuck-PVC cleanup after
-`RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS` (default 300), then waits another
-unchanged window before applying this workaround. The subsequent terminal UI wait
+The sanity failover release and relocate source-clearance waits first try classified
+stuck-PVC cleanup after `RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS` (default 300),
+then wait another unchanged window before applying this workaround. The second
+window starts when classification or targeted cleanup finishes, including when
+classification returns immediately. The failover terminal UI wait
 only retries storage-preserving cleanup. The health recovery wait also supports
 the VRG workaround when cleanup remains blocked.
 

@@ -70,7 +70,7 @@ require_cmd() {
   done
 }
 
-# Convert a Kubernetes duration ("5m", "120s", "1h30m", "500ms") to whole seconds.
+# Convert a Kubernetes duration ("5m", "120s", "1h30m", "1d", "500ms") to whole seconds.
 dr_validation_duration_to_seconds() {
   local raw="${1:-}"
   [[ -n "$raw" ]] || return 1
@@ -84,8 +84,8 @@ if not raw:
 if raw.isdigit():
     print(int(raw))
     raise SystemExit(0)
-units = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
-parts = re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", raw)
+units = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+parts = re.findall(r"(\d+(?:\.\d+)?)(ms|d|h|m|s)", raw)
 if not parts or "".join(num + unit for num, unit in parts) != raw:
     sys.exit(1)
 print(int(sum(float(num) * units[unit] for num, unit in parts)))

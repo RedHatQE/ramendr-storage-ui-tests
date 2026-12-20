@@ -49,11 +49,11 @@ def hub_env(kubeconfig: str) -> dict[str, str]:
     return env
 
 
-_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
+_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|d|h|m|s)")
 
 
 def parse_duration_seconds(raw: str) -> float | None:
-    """Parse a Kubernetes duration string (``5m``, ``120s``, ``1h30m``).
+    """Parse a Kubernetes duration string (``5m``, ``120s``, ``1h30m``, ``1d``).
 
     Returns ``None`` when *raw* is empty or not a valid duration.
     """
@@ -62,7 +62,7 @@ def parse_duration_seconds(raw: str) -> float | None:
         return None
     if raw.isdigit():
         return float(raw)
-    units = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+    units = {"d": 86400, "h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
     parts = _DURATION_RE.findall(raw)
     if not parts or "".join(num + unit for num, unit in parts) != raw:
         return None

@@ -692,7 +692,7 @@ def test_relocate_checks_growth_before_opening_dialog(monkeypatch, force_full, f
         client=client,
         force_full=force_full,
     )
-    _enable_jira_env(monkeypatch)
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="false")
     order = []
 
     def check(*, force=False):
@@ -718,7 +718,10 @@ def test_relocate_checks_growth_before_opening_dialog(monkeypatch, force_full, f
                 monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
             )
         assert order == ["growth"]
-        assert client.outcome_for_parent("VIRTDR-389") != "2"
+        assert client.outcome_for_parent("VIRTDR-389") is None
+        assert all(
+            fields["parent"]["key"] != "VIRTDR-389" for _, fields in client.created
+        )
     else:
         _run_sanity_test(
             monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
