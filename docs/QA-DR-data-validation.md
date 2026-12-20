@@ -44,7 +44,15 @@ You do **not** run `cleanup-gitops-vms-non-primary.sh` or `check-after-dr.sh` se
 
 The UI sanity test (`tests/ui/sanity/test_sanity.py`) starts HammerDB writers after
 DRPC is Healthy, then runs DR validation automatically after each DR phase (healthy on
-the new primary):
+the new primary).
+
+**Storage recovery can delete demoted replicas by default:** classified stuck-PVC
+deletion and the narrow #2370 full-wipe workaround are enabled. Generic full wipes
+require `RAMENDR_SANITY_ALLOW_FULL_WIPE=1`. For relocate-back promotion checks, set
+`RAMENDR_SANITY_PRESERVE_REPLICAS=1` to disable all automatic full wipes and classified
+stuck-PVC deletion; a blocked run may then time out.
+
+Validation runs:
 
 1. After **failover** to `ocp-secondary` — `./scripts/dr-validation/check-after-dr.sh`
 2. After **relocate** back to `ocp-primary` — same check again
@@ -60,8 +68,14 @@ cleanup is not repeated on a timer. The terminal UI wait that follows tolerates 
 brief `WaitOnUserToCleanUp` / `Replicating` window while the target VRG takes its
 first snapshot. If Ramen is still in that state
 `RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS` (default 300) later, the test
-checks the script's stuck-PVC classification once and, when it returns claims,
-runs the cleanup a second time with `--cleanup-stuck-pvcs`. It stops after
+checks the script's stuck-PVC classification and, when it returns claims,
+runs the cleanup a second time with `--skip-pvcs --cleanup-stuck-pvcs`. Classification
+requires no VMs or virt-launcher pods; unavailable or empty results are retried at a
+bounded interval. Only after another unchanged no-progress window following a
+successful classification (or the targeted deletion) does it consider a full wipe:
+the narrow #2370 signature below, or the generic workload-gone path when explicitly
+enabled with `RAMENDR_SANITY_ALLOW_FULL_WIPE=1`. Backend progress resets this window.
+Target kube-object protection blockers exclude both destructive paths. It stops after
 `RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS` (default 900) and fails with the
 progression plus the source-VM list.
 
@@ -105,7 +119,7 @@ The script has two modes, and they differ in what they do with storage:
 
 | Mode | Use | Deletes | Preserves |
 |------|-----|---------|-----------|
-| default | post-DR / teardown | VMs, VMIs, Services, Routes, ExternalSecrets, DataVolumes, **all PVCs**, orphan PVs | nothing in `gitops-vms` |
+| default | explicit full-wipe teardown | VMs, VMIs, Services, Routes, ExternalSecrets, DataVolumes, **all PVCs**, orphan PVs | nothing in `gitops-vms` |
 | `--skip-pvcs` | in-flight failover/relocate | VMs (`--cascade=orphan`), VMIs, Services, Routes, ExternalSecrets; unmanaged leftover PVCs + their PVs | **DataVolumes and PVCs** (orphaned by the VM delete) |
 
 During a failover the user is expected to remove the **workload** from the cluster
@@ -127,30 +141,39 @@ protects — which can otherwise hold `WaitOnUserToCleanUp`.
 
 ### Ramen #2370: demoted VRG stuck at DataReady=False (full-wipe fallback)
 
-After the workload (VMs/VMIs) is gone, the failed-over-from VRG can still stay
-`state=Unknown` with `DataReady=False` (“All PVCs of the VolumeReplicationGroup are not
-ready”), `protectedPVCs` empty, and `pvccount` stale. Ramen then returns
-`Requeue:false` and the hub waits forever for `state=Secondary`, so the DRPC remains in
-`WaitOnUserToCleanUp`. This matches RamenDR/ramen#2370 and cannot be fixed by the
-storage-preserving `--skip-pvcs` cleanup, which deliberately keeps the DataVolumes/PVCs
-that trigger the state.
+After the workload (VMs/VMIs and virt-launcher pods) is gone, the failed-over-from
+VRG can stay `state=Unknown` or `state=Secondary` with `DataReady=False` and a
+message containing “All PVCs” (for example, “All PVCs of the VolumeReplicationGroup
+are not ready”). `Unknown` additionally requires empty `protectedPVCs`; `Secondary`
+is the variant observed on 4.22.13-2 and may still track PVCs. Unrelated “not ready”
+messages do not match. The DRPC can remain in `WaitOnUserToCleanUp`.
 
-The sanity failover wait detects this signature (workload gone, VRG `Unknown`,
-`DataReady=False`, no tracked PVCs) and, after
-`RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS` (default 300), runs one **full-wipe**
-cleanup on the failed-over-from spoke (`cleanup-gitops-vms-non-primary.sh --force
---yes`, i.e. DataVolumes + all PVCs + orphan PVs). The VRG then transitions to
-`Secondary`, the hub sets `PeerReady=True`, and the DRPC progresses to `Completed`.
+The sanity failover release wait first tries classified stuck-PVC cleanup after
+`RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS` (default 300), then waits another
+unchanged window before applying this workaround. The subsequent terminal UI wait
+only retries storage-preserving cleanup. The health recovery wait also supports
+the VRG workaround when cleanup remains blocked.
 
-This workaround deletes the demoted replicas on the old primary, so a later relocate
-back will not promote that data. `RAMENDR_SANITY_PRESERVE_REPLICAS=1` disables all
-automatic full wipes in the failover/relocate waits and stuck-PVC deletion.
-The test may then stall rather than delete protected replicas.
-`RAMENDR_SANITY_FULL_WIPE_ON_STUCK_VRG=0` disables only the VRG-specific workaround;
-`RAMENDR_SANITY_STUCK_PVC_FALLBACK=0` disables only classified stuck-PVC deletion.
-Neither setting alone disables the generic workload-gone full-wipe path, so
-neither alone guarantees replica preservation. Normal `--skip-pvcs` cleanup
-continues to remove only unprotected unmanaged leftovers.
+The workaround runs a **full wipe** on the failed-over-from spoke
+(`cleanup-gitops-vms-non-primary.sh --force --yes`, deleting DataVolumes, all PVCs,
+and orphan PVs). This can unblock demotion and peer readiness, but deletes the
+replicas that a later relocate-back would otherwise promote.
+
+Controls:
+
+- `RAMENDR_SANITY_PRESERVE_REPLICAS=1` disables **all** automatic full wipes and
+  classified stuck-PVC deletion. Normal `--skip-pvcs` cleanup continues to remove
+  unprotected unmanaged leftovers.
+- `RAMENDR_SANITY_FULL_WIPE_ON_STUCK_VRG=0` disables the narrow VRG workaround
+  (enabled by default).
+- `RAMENDR_SANITY_ALLOW_FULL_WIPE=1` opts into the generic workload-gone full wipe
+  without requiring the VRG signature (disabled by default). CI that needs this
+  destructive recovery must set it deliberately.
+- `RAMENDR_SANITY_STUCK_PVC_FALLBACK=0` disables classified stuck-PVC deletion.
+
+The preservation switch overrides all other controls. Disabling only the VRG
+workaround still permits classified stuck-PVC deletion and any explicitly enabled
+generic full wipe.
 
 ### PVCs left on the failed-over-from cluster (ODF known issue)
 

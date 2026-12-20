@@ -300,6 +300,14 @@ audit writer stay **stopped** so Ceph mirroring is not racing a live OLTP fireho
 Smoke tests assert the schema is present; sanity starts writers after DRPC is Healthy,
 captures a fresh baseline immediately before Initiate, and stops writers on teardown.
 
+**Sanity storage recovery can delete replicas on the old primary.** Classified
+stuck-PVC deletion and the narrow Ramen #2370 full-wipe workaround are enabled by
+default. Generic workload-gone full wipes require `RAMENDR_SANITY_ALLOW_FULL_WIPE=1`;
+CI must set this deliberately if needed. Set `RAMENDR_SANITY_PRESERVE_REPLICAS=1`
+when testing relocate-back promotion of existing replicas: it disables all automatic
+full wipes and classified stuck-PVC deletion, so a blocked run may time out.
+See [cleanup behavior and controls](docs/QA-DR-data-validation.md#ramen-2370-demoted-vrg-stuck-at-datareadyfalse-full-wipe-fallback).
+
 For manual DR, start load first:
 
 ```bash
