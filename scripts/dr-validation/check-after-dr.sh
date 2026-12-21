@@ -16,9 +16,9 @@ fi
 
 export PYTHONPATH="${DR_VALIDATION_DIR}:${PYTHONPATH:-}"
 INTERVAL="${DR_VALIDATION_INTERVAL:-10.0}"
-# Default aligns with the 2m-vm DRPolicy: ≤120 s data loss is acceptable.
+# RPO threshold follows the DRPolicy schedulingInterval (5m-vm -> 300 s).
 # Override with DR_VALIDATION_MAX_RPO_SECONDS if the policy schedule changes.
-MAX_RPO_SECONDS="${DR_VALIDATION_MAX_RPO_SECONDS:-120}"
+MAX_RPO_SECONDS=""
 # UTC datetime of the "Initiate" UI click (ISO-8601).  Set by test_sanity.py via
 # DR_VALIDATION_CUTOFF_UTC.  When empty the cutoff-based RPO check is skipped.
 CUTOFF_UTC="${DR_VALIDATION_CUTOFF_UTC:-}"
@@ -39,6 +39,19 @@ echo "=============================================="
 echo ""
 
 ensure_hub_kubeconfig
+RPO_THRESHOLD="$(dr_validation_rpo_threshold)"
+mkdir -p "$AFTER_DIR"
+printf '%s\n' "$RPO_THRESHOLD" > "$AFTER_DIR/rpo-threshold.json"
+read -r MAX_RPO_SECONDS RPO_VERIFIED < <(python3 -c '
+import json,sys
+value=json.loads(sys.argv[1]); print(value["seconds"], str(value["verified"]).lower())
+' "$RPO_THRESHOLD")
+if [[ "$RPO_VERIFIED" != "true" ]]; then
+  err "Overall: INCONCLUSIVE — applicable DRPolicy RPO threshold could not be verified. Set a deliberate DR_VALIDATION_MAX_RPO_SECONDS override or restore policy lookup."
+  printf '%s\n' "Overall: INCONCLUSIVE — unverified RPO threshold: $RPO_THRESHOLD" > "$SUMMARY"
+  exit 2
+fi
+echo "RPO threshold provenance: $RPO_THRESHOLD"
 PRIMARY="$(determine_primary_cluster)"
 [[ -z "$PRIMARY" ]] && PRIMARY="(unknown)"
 echo "Current primary cluster: ${PRIMARY}"
@@ -86,6 +99,7 @@ overall_fail=0
   echo "Time (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "Primary:    ${PRIMARY}"
   echo "RPO max:    ${MAX_RPO_SECONDS}s"
+  echo "RPO provenance: ${RPO_THRESHOLD}"
   echo "Baseline:   ${BASELINE_DIR:-none}"
   echo "After:      ${AFTER_DIR}"
   echo ""

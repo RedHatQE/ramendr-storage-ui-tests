@@ -18,8 +18,10 @@ Set `DR_VALIDATION_MODE=timestamp` to use the original per-VM timestamp writer
    baseline and does **not** start OLTP.
 2. **Before DR (sanity)** — after `gitops-vm-protection` is Healthy, sanity starts
    autopilot + audit on every VM (`systemctl enable --now` / Windows AtStartup so both
-   resume after failover reboot), polls until the audit trail is live (~1 min), then
-   captures a fresh baseline immediately before Initiate. For manual DR:
+   resume after failover reboot), polls until the audit is fresh and two snapshots
+   show TPC-C growth on every VM (PostgreSQL: orders/history/order_line;
+   SQL Server: orders/history), then captures a fresh baseline immediately before
+   each Initiate (failover and relocate). For manual DR:
    `./scripts/dr-validation/start-hammerdb-load-incluster.sh`, then
    `./scripts/dr-validation/status-hammerdb.sh` (fresh audit on every VM), then
    `./scripts/dr-validation/save-db-baseline-snapshot.sh`.
@@ -31,12 +33,38 @@ Set `DR_VALIDATION_MODE=timestamp` to use the original per-VM timestamp writer
    `./scripts/dr-validation/stop-hammerdb-load-incluster.sh` (Linux `systemctl disable`
    and Windows drop the AtStartup trigger so a reboot does not resume OLTP).
 
+HammerDB mode uses a fixed pre-DR baseline at `.work/dr-validation-db/auto/latest`.
+`start-snapshot-daemon.sh` only seeds it if missing; it does not start a rolling
+HammerDB daemon. After an authorized database rebuild, capture a new baseline
+before any manual DR comparison. Sanity refreshes it immediately before Initiate.
+The baseline collector normally refreshes audit services on its selected targets;
+set `DR_VALIDATION_SKIP_AUDIT_REFRESH=1` for collection without service restarts.
+
+On Linux, the installer uses the separate `ramendr-dr-hammerdb-build.service`
+unit to run `ramendr-hammerdb-autopilot --build-only` and exit without starting
+OLTP. The continuous workload unit remains flagless. The wrapper verifies an
+existing schema before building and restores a missing completion marker when
+the schema is complete. It refuses to rebuild an incomplete, nonempty or
+unverifiable database; rerun the installer for an intentional database rebuild.
+Verification failures and invalid settings preserve an existing marker.
+Generated Tcl uses environment credentials and attempts to disable the jobs
+repository when those HammerDB internals are available.
+The wrapper rejects invalid warehouse/VU counts and verifies the populated tables
+and all five procedures before recording completion. `new_order` must exist but
+need not grow: delivery transactions drain this queue.
+Installer and wrapper share `DR_VALIDATION_HAMMERDB_STATE_DIR`, defaulting to
+`${DR_VALIDATION_DATA_ROOT:-/var/lib/ramendr-dr-validation}/hammerdb`.
+
 Do **not** `TRUNCATE`/`DELETE` TPC-C tables to reclaim space: post-DR compare treats
 row-count drops as data loss, and live TPC-C needs FK-consistent rows.
 
 A **PASS** means audit sequence continuity, no TPC-C row-count regression vs baseline
 on any supported platform (PostgreSQL or SQL Server),
-and RPO within `DR_VALIDATION_MAX_RPO_SECONDS` (default `120` s).
+and RPO within a verified DRPC-referenced DRPolicy `schedulingInterval` or an
+explicit `DR_VALIDATION_MAX_RPO_SECONDS` override. Missing policy references and
+unreadable intervals return **INCONCLUSIVE (exit 2)**, with provenance in
+`rpo-threshold.json` and the summary. The numeric fallback is diagnostic only and
+cannot authorize PASS.
 
 | Path | Purpose |
 |------|---------|
@@ -142,8 +170,14 @@ replicated with the protected KubeVirt workload.
 
 A **PASS** means no missing sequence numbers, no parse errors, and no RPO threshold breach.
 Sequence gaps imply lost writes (RPO breach); the checker estimates an upper bound as
-`gap * interval` seconds and fails when that estimate is greater than `DR_VALIDATION_MAX_RPO_SECONDS`
-(default `120` seconds / 2 minutes, aligned with the `2m-vm` DRPolicy).
+`gap * interval` seconds and fails when that estimate is greater than the DRPolicy
+`schedulingInterval` (read from the DRPC's referenced policy; `5m-vm` commonly uses
+`300` seconds / 5 minutes).
+Set `DR_VALIDATION_MAX_RPO_SECONDS` only to override the policy-derived threshold.
+When policy lookup fails, `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` defaults to 300
+for diagnostic provenance; the wrapper returns INCONCLUSIVE (exit 2), not PASS.
+The DRPolicy must come from the DRPC reference; a configured default policy does
+not establish the applicable threshold.
 
 ## Components
 
@@ -171,7 +205,8 @@ Sequence gaps imply lost writes (RPO breach); the checker estimates an upper bou
 | `DR_VALIDATION_STATUS_MAX_AGE_SEC` | `300` | Max audit age for `status-hammerdb.sh` freshness check (not used with `--schema-only`) |
 | `DR_VALIDATION_LOG_PATH` | `/var/lib/ramendr-dr-validation/timestamps.log` | Log on VM |
 | `DR_VALIDATION_INTERVAL` | `10.0` | Seconds between records |
-| `DR_VALIDATION_MAX_RPO_SECONDS` | `120` | Fail check when estimated RPO (`max_seq_gap * interval`) exceeds this threshold |
+| `DR_VALIDATION_MAX_RPO_SECONDS` | DRPolicy `schedulingInterval` when available | Explicit RPO override; otherwise require verified DRPC policy lookup. Missing lookup returns INCONCLUSIVE (exit 2). |
+| `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` | `300` | Diagnostic threshold when policy lookup fails; never authorizes PASS. Provenance is written to `rpo-threshold.json`. |
 | `RAMENDR_SANITY_MAX_RTO_SECONDS` | `1200` | UI sanity test: fail when measured failover/relocate RTO exceeds this limit |
 | `RAMENDR_SANITY_RTO_WARN_SECONDS` | `900` | UI sanity test: log a warning when RTO exceeds this threshold (still below hard limit) |
 | `DR_VALIDATION_SNAPSHOT_KEEP` | `1` | Auto-snapshot dirs to retain (latest only; `latest` symlink always points at current baseline) |

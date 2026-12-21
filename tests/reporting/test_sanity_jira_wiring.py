@@ -22,19 +22,21 @@ import pytest
 import reporting.jira_results as jira_results
 from reporting.jira_client import JiraWriteError
 from tests.ui.sanity import test_sanity as sanity
+from tests.utils.pattern_variant import vm_drpolicy_name
 
+_VM_DRPOLICY = vm_drpolicy_name()
 _HEALTHY_PRIMARY_FRESH = {
-    "policy": "2m-vm",
+    "policy": _VM_DRPOLICY,
     "cluster": "ocp-primary",
     "status": "Healthy",
 }
 _HEALTHY_SECONDARY_POST_FAILOVER = {
-    "policy": "2m-vm",
+    "policy": _VM_DRPOLICY,
     "cluster": "ocp-secondary",
     "status": "Healthy",
 }
 _HEALTHY_PRIMARY_POST_RELOCATE = {
-    "policy": "2m-vm",
+    "policy": _VM_DRPOLICY,
     "cluster": "ocp-primary",
     "status": "Healthy",
 }
@@ -254,7 +256,7 @@ def _patch_common(
         },
     )
     monkeypatch.setattr(sanity, "_save_hammerdb_baseline_snapshot", lambda **kw: None)
-    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", lambda: None)
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", lambda **kw: None)
     monkeypatch.setattr(sanity, "_run_cleanup_non_primary_cluster", lambda **kw: None)
     monkeypatch.setattr(
         sanity, "_wait_for_vms_running_with_ssh_service", lambda *a, **kw: []
@@ -268,6 +270,12 @@ def _patch_common(
     monkeypatch.setattr(sanity, "_is_relocate_truly_done", lambda *a, **kw: True)
     monkeypatch.setattr(
         sanity, "_wait_for_relocate_secondary_cleared", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        sanity, "_wait_for_failover_cleanup_release", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        sanity, "_wait_for_failover_terminal_status", lambda *a, **kw: None
     )
     monkeypatch.setattr(sanity, "_relocate_best_effort_progress", lambda *a, **kw: None)
     # _jira_reporting_setup() now builds its client via
@@ -318,6 +326,39 @@ def test_fresh_run_reports_failover_pass_and_relocate_pass(monkeypatch):
 
     assert client.outcome_for_parent("VIRTDR-392") == "3"  # PASS
     assert client.outcome_for_parent("VIRTDR-389") == "3"  # PASS
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+def test_failover_cleanup_runs_before_terminal_status_wait(monkeypatch, force_full):
+    """Regression: Ramen can skip FailedOver and park in WaitOnUserToCleanUp.
+
+    The non-primary cleanup must be driven before the terminal UI wait, otherwise
+    the wait burns its timeout and cleanup never runs.
+    """
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch)
+    order: list[str] = []
+    monkeypatch.setattr(
+        sanity,
+        "_wait_for_failover_cleanup_release",
+        lambda *a, **kw: order.append("cleanup"),
+    )
+    monkeypatch.setattr(
+        sanity,
+        "_wait_for_failover_terminal_status",
+        lambda *a, **kw: order.append("terminal"),
+    )
+
+    _run_sanity_test(monkeypatch, run_dr_data_validation=_make_run_dr_data_validation())
+
+    assert order[:2] == ["cleanup", "terminal"], order
 
 
 def test_fresh_run_failover_and_relocate_share_one_run_id(monkeypatch):
@@ -638,6 +679,54 @@ def test_force_full_fresh_run_reports_failover_pass_and_relocate_pass(monkeypatc
 
     assert client.outcome_for_parent("VIRTDR-392") == "3"  # PASS
     assert client.outcome_for_parent("VIRTDR-389") == "3"  # PASS
+
+
+@pytest.mark.parametrize("force_full", [False, True])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_relocate_checks_growth_before_opening_dialog(monkeypatch, force_full, frozen):
+    client = FakeSanityJiraClient()
+    _patch_common(
+        monkeypatch,
+        initial_state=_HEALTHY_PRIMARY_FRESH,
+        backend_phase="Deployed",
+        client=client,
+        force_full=force_full,
+    )
+    _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="false")
+    order = []
+
+    def check(*, force=False):
+        if force:
+            order.append("growth")
+            if frozen:
+                pytest.fail("OLTP did not resume after failover")
+
+    def baseline(*, phase):
+        if phase == "relocate":
+            order.append("baseline")
+
+    monkeypatch.setattr(sanity, "_require_hammerdb_oltp_recording", check)
+    monkeypatch.setattr(sanity, "_save_hammerdb_baseline_snapshot", baseline)
+    monkeypatch.setattr(
+        _FakeDRPCPage,
+        "open_relocate_dialog",
+        lambda self, name: order.append("dialog"),
+    )
+    if frozen:
+        with pytest.raises(pytest.fail.Exception, match="did not resume"):
+            _run_sanity_test(
+                monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+            )
+        assert order == ["growth"]
+        assert client.outcome_for_parent("VIRTDR-389") is None
+        assert all(
+            fields["parent"]["key"] != "VIRTDR-389" for _, fields in client.created
+        )
+    else:
+        _run_sanity_test(
+            monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()
+        )
+        assert order == ["growth", "dialog", "baseline"]
 
 
 def test_force_full_failover_and_relocate_share_one_run_id(monkeypatch):
@@ -963,10 +1052,10 @@ def test_resumed_failover_validation_is_relocate_precondition(monkeypatch):
     )
     _enable_jira_env(monkeypatch, JIRA_REPORT_BLOCKED="true")
 
-    def fail(self, *a, **kw):
+    def fail(*a, **kw):
         raise AssertionError("resume not settled")
 
-    monkeypatch.setattr(_FakeDRPCPage, "wait_for_failover_complete_state", fail)
+    monkeypatch.setattr(sanity, "_wait_for_failover_terminal_status", fail)
     with pytest.raises(AssertionError, match="resume not settled"):
         _run_sanity_test(
             monkeypatch, run_dr_data_validation=_make_run_dr_data_validation()

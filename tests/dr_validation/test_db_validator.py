@@ -10,6 +10,7 @@ import pytest
 
 from ramendr_dr_validation.db_validator import (
     compare_cross_disk_coherence,
+    compare_tpcc_counts,
     validate_snapshot_file,
 )
 
@@ -379,3 +380,28 @@ def test_validate_cross_disk_coherence_against_baseline(tmp_path: Path) -> None:
     )
     assert payload["ok"] is True
     assert payload["cross_disk_inconsistencies"] == []
+
+
+def test_compare_tpcc_counts_ignores_new_order_shrinking() -> None:
+    """TPC-C Delivery deletes from new_order, so a lower count is not data loss."""
+    before = {
+        "orders": 41417,
+        "order_line": 413915,
+        "new_order": 9408,
+        "history": 41527,
+    }
+    after = {
+        "orders": 113755,
+        "order_line": 1137176,
+        "new_order": 8693,
+        "history": 114482,
+    }
+    assert compare_tpcc_counts(before, after) == []
+
+
+def test_compare_tpcc_counts_still_flags_lost_orders() -> None:
+    before = {"orders": 900, "new_order": 100, "history": 50}
+    after = {"orders": 890, "new_order": 80, "history": 50}
+    assert compare_tpcc_counts(before, after) == [
+        "orders: row count decreased 900 -> 890"
+    ]

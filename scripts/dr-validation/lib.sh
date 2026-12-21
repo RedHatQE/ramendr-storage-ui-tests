@@ -70,6 +70,117 @@ require_cmd() {
   done
 }
 
+# Convert a Kubernetes duration ("5m", "120s", "1h30m", "1d", "500ms") to whole seconds.
+dr_validation_duration_to_seconds() {
+  local raw="${1:-}"
+  [[ -n "$raw" ]] || return 1
+  python3 - "$raw" <<'PY'
+import re
+import sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(1)
+if raw.isdigit():
+    print(int(raw))
+    raise SystemExit(0)
+units = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+parts = re.findall(r"(\d+(?:\.\d+)?)(ms|d|h|m|s)", raw)
+if not parts or "".join(num + unit for num, unit in parts) != raw:
+    sys.exit(1)
+print(int(sum(float(num) * units[unit] for num, unit in parts)))
+PY
+}
+
+# Print the schedulingInterval of the DRPolicy behind the VM-protection DRPC.
+# The policy is the source of truth for the post-DR RPO threshold (5m -> 300s);
+# DR_VALIDATION_MAX_RPO_SECONDS remains an explicit operator override.
+# shellcheck disable=SC2120  # optional policy name; callers may pass one
+dr_policy_interval_seconds() {
+  local policy="${1:-}" raw seconds
+  if [[ -z "$policy" ]]; then
+    if ! policy="$(oc get drplacementcontrol "$DRPC_NAME" -n "$DRPC_NAMESPACE" \
+      -o jsonpath='{.spec.drPolicyRef.name}' --request-timeout=20s 2>/dev/null)"; then
+      return 1
+    fi
+  fi
+  [[ -n "$policy" ]] || return 1
+  if ! raw="$(oc get drpolicy "$policy" \
+    -o jsonpath='{.spec.schedulingInterval}' --request-timeout=20s 2>/dev/null)"; then
+    return 1
+  fi
+  [[ -n "$raw" ]] || return 1
+  seconds="$(dr_validation_duration_to_seconds "$raw" 2>/dev/null || true)"
+  [[ -n "$seconds" ]] || return 1
+  echo "$seconds"
+}
+
+# Max allowed data loss after DR: explicit override, else the DRPolicy interval.
+dr_validation_max_rpo_seconds() {
+  if [[ -n "${DR_VALIDATION_MAX_RPO_SECONDS:-}" ]]; then
+    echo "$DR_VALIDATION_MAX_RPO_SECONDS"
+    return 0
+  fi
+  local seconds
+  if seconds="$(dr_policy_interval_seconds)"; then
+    echo "$seconds"
+    return 0
+  fi
+  echo "${DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS:-300}"
+}
+
+# Machine-readable provenance; the numeric fallback is diagnostic, not proof of RPO.
+dr_validation_rpo_threshold() {
+  local seconds source verified
+  source=fallback verified=false
+  seconds="${DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS:-300}"
+  if [[ -n "${DR_VALIDATION_MAX_RPO_SECONDS:-}" ]]; then
+    seconds="$DR_VALIDATION_MAX_RPO_SECONDS" source=override verified=true
+  elif seconds="$(dr_policy_interval_seconds)"; then
+    source=drpolicy verified=true
+  else
+    seconds="${DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS:-300}"
+  fi
+  python3 - "$seconds" "$source" "$verified" <<'PYCODE'
+import json, math, sys
+try:
+    seconds = float(sys.argv[1])
+except ValueError:
+    seconds = 0
+valid = math.isfinite(seconds) and seconds > 0
+print(json.dumps({"seconds": seconds if valid else None, "source": sys.argv[2],
+                  "verified": valid and sys.argv[3] == "true"}))
+PYCODE
+}
+
+# Distinguish source release from the later VM boot/health wait. No storage wipe
+# is authorized here; return the outstanding obligation to the operator.
+wait_for_dr_cleanup_release() {
+  local deadline=$((SECONDS + ${POST_DR_RELEASE_TIMEOUT_SECONDS:-300})) state progression
+  while :; do
+    if ! state="$(oc get drplacementcontrol "$DRPC_NAME" -n "$DRPC_NAMESPACE" -o json --request-timeout=20s 2>/dev/null)"; then
+      state=""
+    fi
+    progression="$(printf '%s' "$state" | python3 -c '
+import json,sys
+try:
+    status=json.load(sys.stdin).get("status") or {}
+    print((status.get("progression") or status.get("phase") or "").strip().lower())
+except (ValueError, AttributeError):
+    print("unavailable")
+' 2>/dev/null || true)"
+    case "$progression" in
+      completed|deployed|failedover|relocated) return 0 ;;
+    esac
+    if [[ "$SECONDS" -ge "$deadline" ]]; then
+      echo "DR source release is unverified (progression=${progression:-unavailable})." >&2
+      echo "Operator action required: inspect DRPC/VRG and remaining source DataVolumes/PVCs; choose storage cleanup explicitly, then rerun." >&2
+      return 2
+    fi
+    sleep 5
+  done
+}
+
 determine_primary_cluster() {
   local placement_cluster
   placement_cluster=$(oc get placementdecision -n "$DRPC_NAMESPACE" \

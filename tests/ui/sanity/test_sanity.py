@@ -3,6 +3,12 @@
 Run after scripts/redeploy.sh completes (HammerDB TPC-C schema should be present;
 this module starts OLTP writers after DRPC is Healthy and stops them on teardown).
 
+Storage recovery can delete replicas: classified stuck-PVC deletion and the narrow
+Ramen #2370 VRG-scoped recovery are enabled by default. Generic workload-gone
+recovery requires RAMENDR_SANITY_ALLOW_FULL_WIPE=1 and the same ownership proof.
+Neither path authorizes a namespace-wide wipe. Set
+RAMENDR_SANITY_PRESERVE_REPLICAS=1 to disable all automatic replica deletion.
+
 Usage:
     pytest tests/ui/sanity/test_sanity.py -m smoke
 
@@ -14,6 +20,24 @@ After each DR phase (failover to secondary, relocate back to primary), the test
 runs ./scripts/dr-validation/check-after-dr.sh (HammerDB PostgreSQL by default, or
 legacy timestamp logs when DR_VALIDATION_MODE=timestamp).
 Set RAMENDR_SANITY_SKIP_DR_VALIDATION=1 or SKIP_DR_VALIDATION=1 to skip that step.
+The failover wait is DRPC-aware: once the UI reads FailedOver, the test keeps polling
+the DRPC progression and runs the non-primary cleanup once as soon as Ramen reports
+WaitOnUserToCleanUp (the source workload must be released before the target VMs can
+start). If Ramen is still there RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS (default
+300) later without progress, the test rechecks stuck PVCs at a bounded interval
+and makes at most one targeted attempt with --cleanup-stuck-pvcs. VRG-scoped storage recovery
+is considered only after another unchanged window, for the narrow #2370 signature
+or with RAMENDR_SANITY_ALLOW_FULL_WIPE=1. It gives up after
+RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS (default 900) with the progression and
+source-VM list in the failure message.
+
+After a failover/relocate stalls with the workload already gone, the recovery wait
+escalates once to cleanup-gitops-vms-non-primary.sh --skip-pvcs --cleanup-stuck-pvcs
+when the non-primary spoke has no VMs/virt-launcher pods, the DRPC has shown no
+progress for RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS (default 300), and the
+cleanup script classifies at least one PVC as stuck. Disable with
+RAMENDR_SANITY_STUCK_PVC_FALLBACK=0. Set RAMENDR_SANITY_PRESERVE_REPLICAS=1 to
+disable every automatic replica recovery and classified stuck-PVC deletion.
 Default RTO hard limit is 1200s (20 min); override with RAMENDR_SANITY_MAX_RTO_SECONDS.
 Warn when RTO exceeds 900s (RAMENDR_SANITY_RTO_WARN_SECONDS); fail only above the 20 min limit.
 DR validation subprocess timeout defaults to 900s (RAMENDR_SANITY_DR_VALIDATION_TIMEOUT_SECONDS).
@@ -25,6 +49,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
+import signal
 import subprocess
 import tempfile
 import time
@@ -43,7 +70,7 @@ from config.settings import (
     PRIMARY_KUBECONFIG,
     SECONDARY_KUBECONFIG,
 )
-from tests.utils.pattern_variant import has_vm_drpc
+from tests.utils.pattern_variant import has_vm_drpc, vm_drpolicy_name
 from pages.dashboard_page import DashboardPage
 from pages.drpc_page import DRPCPage
 from pages.login_page import LoginPage
@@ -57,6 +84,7 @@ from reporting.jira_results import (
 from tests.utils.dr_validation import (
     assert_all_hammerdb_snapshots_ready,
     collect_db_snapshot,
+    drpolicy_interval_seconds,
     hammerdb_mode_active,
     start_hammerdb_load,
     stop_hammerdb_load,
@@ -73,6 +101,12 @@ _SKIP_DR_TIMESTAMP_VALIDATION = (
     or os.getenv("SKIP_DR_VALIDATION", "0") == "1"
 )
 
+# DRPolicy that backs the gitops-vm-protection DRPC; its schedulingInterval is
+# the expected RPO and is read from the cluster instead of being hardcoded.
+_VM_DRPOLICY = vm_drpolicy_name()
+_DRPOLICY_INTERVAL_SECONDS: float | None = None
+_DRPOLICY_INTERVAL_FETCHED = False
+
 _MAX_RTO_SECONDS = float(os.getenv("RAMENDR_SANITY_MAX_RTO_SECONDS", "1200"))
 _RTO_WARN_SECONDS = float(os.getenv("RAMENDR_SANITY_RTO_WARN_SECONDS", "900"))
 _DR_VALIDATION_TIMEOUT_SECONDS = float(
@@ -84,6 +118,49 @@ _CLEANUP_TIMEOUT_SECONDS = float(
         os.getenv("RAMENDR_SANITY_DR_VALIDATION_TIMEOUT_SECONDS", "600"),
     )
 )
+# One switch gates every automatic full wipe and classified stuck-PVC deletion.
+_PRESERVE_REPLICAS = os.getenv("RAMENDR_SANITY_PRESERVE_REPLICAS", "0").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+
+
+_ALLOW_FULL_WIPE = os.getenv("RAMENDR_SANITY_ALLOW_FULL_WIPE", "0").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+
+
+class _RetryableBackendReadError(Exception):
+    """The hub status could not be read; a wait may retry within its deadline."""
+
+
+class _ReleaseDeadlineExpired(Exception):
+    """An operation exhausted its caller's release-wait budget."""
+
+
+def _bounded_timeout(limit: float, deadline: float | None) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _ReleaseDeadlineExpired("release deadline exhausted")
+    return min(limit, remaining)
+
+
+# One-shot escalation for PVCs left stuck on the failed-over-from spoke. Fires only
+# when the workload is gone, the DRPC shows no progress for the configured window,
+# and the cleanup script classifies a claim as stuck (see _StuckPvcFallback).
+_STUCK_PVC_FALLBACK_ENABLED = os.getenv(
+    "RAMENDR_SANITY_STUCK_PVC_FALLBACK", "1"
+).lower() not in {"0", "false", "no"}
+_STUCK_PVC_NO_PROGRESS_SECONDS = float(
+    os.getenv("RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS", "300")
+)
+# Minimum spacing between stuck-PVC classifications (each one runs the script).
+_STUCK_PVC_EVAL_INTERVAL_SECONDS = 120.0
 # How many edge VMs the test expects (2 Linux + 2 Windows; SSH on port 22).
 _EXPECTED_VMS = int(os.getenv("RAMENDR_EXPECTED_VMS", str(EXPECTED_EDGE_VM_COUNT)))
 # Hard timeout for the SSH-reachability polling that ends the RTO clock (default 30 min).
@@ -198,6 +275,26 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _vm_drpolicy_interval_seconds() -> float | None:
+    """Resolve the DRPolicy schedulingInterval once for RTO messaging."""
+    global _DRPOLICY_INTERVAL_SECONDS, _DRPOLICY_INTERVAL_FETCHED
+    if not _DRPOLICY_INTERVAL_FETCHED:
+        _DRPOLICY_INTERVAL_SECONDS = drpolicy_interval_seconds(
+            kubeconfig=HUB_KUBECONFIG, policy_name=_VM_DRPOLICY
+        )
+        _DRPOLICY_INTERVAL_FETCHED = True
+    return _DRPOLICY_INTERVAL_SECONDS
+
+
+def _drpolicy_target_label(interval_seconds: float | None) -> str:
+    """Human-readable DRPolicy RPO target (``5m`` -> ``~5m (5m-vm)``)."""
+    if not interval_seconds:
+        return f"the {_VM_DRPOLICY} DRPolicy interval (could not read it)"
+    if interval_seconds % 60 == 0:
+        return f"~{interval_seconds / 60:.0f}m ({_VM_DRPOLICY})"
+    return f"~{interval_seconds:.0f}s ({_VM_DRPOLICY})"
+
+
 def _assert_rto_within_standard(*, phase: str, started_at: float | None) -> None:
     """Assert measured failover/relocate duration is within the configured RTO."""
     if started_at is None:
@@ -209,7 +306,8 @@ def _assert_rto_within_standard(*, phase: str, started_at: float | None) -> None
     if elapsed > _RTO_WARN_SECONDS:
         print(
             f"WARNING: {phase} RTO exceeded {_RTO_WARN_SECONDS:.0f}s "
-            f"(elapsed={elapsed:.1f}s; DRPolicy target is ~2m). "
+            f"(elapsed={elapsed:.1f}s; DRPolicy target is "
+            f"{_drpolicy_target_label(_vm_drpolicy_interval_seconds())}). "
             f"Still within {_MAX_RTO_SECONDS:.0f}s hard limit."
         )
     assert elapsed <= _MAX_RTO_SECONDS, (
@@ -691,23 +789,55 @@ def _run_dr_data_validation(
     )
 
 
-def _run_cleanup_non_primary_cluster(*, skip_pvcs: bool = False):
+def _run_cleanup_non_primary_cluster(
+    *,
+    skip_pvcs: bool = False,
+    cleanup_stuck_pvcs: bool = False,
+    recovery_vrg: str | None = None,
+    expected_source_cluster: str | None = None,
+    deadline: float | None = None,
+):
     """Run non-primary cleanup script (auto-confirm) after DR action-needed.
 
     Pass skip_pvcs=True during failover and relocate cleanup. The non-primary
-    spoke still holds VolumeGroupReplication state Ramen needs to demote/promote;
-    deleting DV/VM-owned PVCs there while replication is settling breaks
+    spoke still holds the VolumeGroupReplication replicas Ramen demotes after
+    failover, and Kubernetes GC cascades VM -> DataVolume -> PVC through
+    ownerReferences; deleting those PVCs while replication is settling breaks
     lastGroupSyncTime and leaves DRPC Protected=False (former primary after
-    failover, secondary during relocate).
+    failover, secondary during relocate). The script therefore deletes each VM
+    with --cascade=orphan and then stops its VMI, keeping DV + PVC in place.
 
-    With --skip-pvcs the cleanup script still removes standalone
-    additionalPvcDisks leftovers (PVCs not owned by a DataVolume/VirtualMachine
-    and not VGR/Ramen/CDI-protected). Those orphans block WaitOnUserToCleanUp
-    after failover once VMs are gone.
+    With --skip-pvcs the script still removes unmanaged leftovers: PVCs not
+    owned by a DataVolume/VirtualMachine, not mounted by a pod and not
+    VGR/Ramen/CDI-protected. Those orphans block WaitOnUserToCleanUp after
+    failover once the VMs are gone.
+
+    cleanup_stuck_pvcs additionally passes --cleanup-stuck-pvcs (ODF known issue:
+    PVCs left on the failed-over-from cluster). It is only used by the one-shot
+    _StuckPvcFallback escalation, never by the periodic cleanup loops, because
+    deleting still-demoting replicas breaks lastGroupSyncTime. Destructive calls
+    require expected_source_cluster; the script rejects discovery of another spoke
+    before it accesses that spoke, including when --force is used.
     """
+    if _PRESERVE_REPLICAS:
+        skip_pvcs = True
+        cleanup_stuck_pvcs = False
+        recovery_vrg = None
+    if (
+        not skip_pvcs or cleanup_stuck_pvcs or recovery_vrg
+    ) and not expected_source_cluster:
+        raise ValueError("Destructive cleanup requires expected_source_cluster")
+    if not skip_pvcs:
+        raise ValueError(
+            "Sanity cannot authorize a namespace-wide wipe; use VRG-scoped recovery"
+        )
+    cleanup_timeout = _bounded_timeout(_CLEANUP_TIMEOUT_SECONDS, deadline)
     repo_root = _repo_root()
     script_path = repo_root / "scripts" / "cleanup-gitops-vms-non-primary.sh"
     assert script_path.exists(), f"Cleanup script not found: {script_path}"
+
+    if cleanup_stuck_pvcs and not skip_pvcs:
+        raise ValueError("cleanup_stuck_pvcs requires skip_pvcs=True")
 
     # --force bypasses the drpc-guard PlacementDecision check, which can block
     # during an in-flight relocate triggered by the test itself (the decision
@@ -715,20 +845,58 @@ def _run_cleanup_non_primary_cluster(*, skip_pvcs: bool = False):
     flags = "--force"
     if skip_pvcs:
         flags += " --skip-pvcs"
-    cmd = f"printf 'yes\\n' | {script_path} {flags}"
+    if cleanup_stuck_pvcs:
+        flags += " --cleanup-stuck-pvcs"
+    if recovery_vrg:
+        if not skip_pvcs:
+            raise ValueError("VRG-scoped recovery requires skip_pvcs=True")
+        flags += f" --cleanup-vrg {shlex.quote(recovery_vrg)}"
+    if expected_source_cluster:
+        flags += f" --expected-cluster {shlex.quote(expected_source_cluster)}"
+    cmd = f"printf 'yes\\n' | {shlex.quote(str(script_path))} {flags}"
     env = os.environ.copy()
     env["KUBECONFIG"] = HUB_KUBECONFIG
     try:
-        result = subprocess.run(  # noqa: S603
-            ["bash", "-lc", cmd],  # noqa: S607
-            cwd=repo_root,
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=_CLEANUP_TIMEOUT_SECONDS,
-        )
+        if deadline is None:
+            result = subprocess.run(  # noqa: S603
+                ["bash", "-lc", cmd],  # noqa: S607
+                cwd=repo_root,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=cleanup_timeout,
+            )
+        else:
+            # Kill the entire cleanup process group on expiry; killing only
+            # the shell would leave its oc/cleanup children running past budget.
+            _bounded_timeout(cleanup_timeout, deadline)
+            with subprocess.Popen(  # noqa: S603
+                ["bash", "-lc", cmd],  # noqa: S607
+                cwd=repo_root,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            ) as process:
+                try:
+                    stdout, stderr = process.communicate(
+                        timeout=_bounded_timeout(cleanup_timeout, deadline)
+                    )
+                except (subprocess.TimeoutExpired, _ReleaseDeadlineExpired):
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.communicate()
+                    raise
+                result = subprocess.CompletedProcess(
+                    cmd, process.returncode, stdout, stderr
+                )
     except subprocess.TimeoutExpired as exc:
+        if deadline is not None:
+            raise _ReleaseDeadlineExpired("cleanup exceeded release budget") from exc
         stdout = exc.stdout or ""
         stderr = exc.stderr or ""
         if isinstance(stdout, bytes):
@@ -747,6 +915,18 @@ def _run_cleanup_non_primary_cluster(*, skip_pvcs: bool = False):
         f"stdout:\n{result.stdout}\n"
         f"stderr:\n{result.stderr}"
     )
+
+    # The script's output is the only record of what it orphaned/stopped/deleted
+    # (and of a detach that silently matched nothing). Keep the tail in the
+    # pytest log even on success; failures print the full output above.
+    tail = (result.stdout or "").strip().splitlines()[-40:]
+    if tail:
+        print(
+            f"--- cleanup-gitops-vms-non-primary.sh output "
+            f"({flags}; last {len(tail)} lines) ---"
+        )
+        for line in tail:
+            print(line)
 
 
 def _assert_managed_clusters_available():
@@ -796,7 +976,7 @@ def _assert_managed_clusters_available():
     )
 
 
-def _get_drpc_protected_condition() -> dict[str, str]:
+def _get_drpc_protected_condition(*, deadline: float | None = None) -> dict[str, str]:
     """Read DRPC Protected / NoClusterDataConflict status from the hub API."""
     result = subprocess.run(  # noqa: S603
         [
@@ -813,11 +993,16 @@ def _get_drpc_protected_condition() -> dict[str, str]:
         text=True,
         capture_output=True,
         check=False,
+        timeout=_bounded_timeout(20, deadline),
     )
-    assert result.returncode == 0, (
-        f"Failed to read DRPlacementControl status from hub.\nstderr:\n{result.stderr}"
-    )
-    drpc = json.loads(result.stdout)
+    if result.returncode != 0:
+        raise _RetryableBackendReadError(
+            f"Failed to read DRPlacementControl status from hub: {result.stderr}"
+        )
+    try:
+        drpc = json.loads(result.stdout)
+    except ValueError as exc:
+        raise _RetryableBackendReadError("Invalid DRPlacementControl JSON") from exc
     status = drpc.get("status", {})
     conditions = {c["type"]: c for c in status.get("conditions", [])}
     protected = conditions.get("Protected", {})
@@ -838,13 +1023,51 @@ def _get_drpc_protected_condition() -> dict[str, str]:
     }
 
 
+# Substrings of the DRPC Protected message that mean the blocker is kube-object
+# protection on the target, not source volumes. Deleting source PVCs cannot help
+# in that state, and doing it destroys replicas needlessly.
+_KUBE_OBJECT_BLOCKER_MARKERS = (
+    "kube object",
+    "kubeobjects",
+    "clusterdataprotected",
+)
+
+
+def _drpc_blocker_is_kube_objects(backend: dict[str, str]) -> bool:
+    """True when the DRPC is blocked on kube-object protection, not volumes."""
+    message = (backend.get("protected_message") or "").lower()
+    return any(marker in message for marker in _KUBE_OBJECT_BLOCKER_MARKERS)
+
+
 _GITOPS_VMS_NAMESPACE = "gitops-vms"
 _RELOCATE_COMPLETE_TIMEOUT_MS = int(
     float(os.getenv("RAMENDR_SANITY_RELOCATE_COMPLETE_TIMEOUT_SECONDS", "1800")) * 1000
 )
+# How long the failover wait keeps driving WaitOnUserToCleanUp before giving up.
+_FAILOVER_CLEANUP_TIMEOUT_MS = int(
+    float(os.getenv("RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS", "900")) * 1000
+)
+_FAILOVER_TERMINAL_STATUS_RE = re.compile(
+    r"^(?:FailedOver|Failover\s*complete|Healthy)$",
+    re.IGNORECASE,
+)
+_FAILOVER_CLEANUP_STATUS_RE = re.compile(
+    r"WaitOnUserToCleanUp|Action\s*needed",
+    re.IGNORECASE,
+)
+_DRPC_NAMESPACE = "openshift-dr-ops"
+# Ramen #2370 workaround: when the demoted VRG stays Unknown/DataReady=False
+# after the workload is gone, the only path that unblocks the DRPC is deleting
+# the leftover DataVolumes/PVCs on the failed-over-from spoke. Enabled by
+# default because without it the sanity test waits until timeout; set to 0 to
+# disable this specific workaround. The shared preservation switch also gates
+# generic full wipes; this VRG-specific switch alone does not preserve replicas.
+_FULL_WIPE_ON_STUCK_VRG = os.getenv("RAMENDR_SANITY_FULL_WIPE_ON_STUCK_VRG", "1") != "0"
 
 
-def _list_gitops_vm_names(kubeconfig: str) -> list[str] | None:
+def _list_gitops_vm_names(
+    kubeconfig: str, *, deadline: float | None = None
+) -> list[str] | None:
     """Return VirtualMachine names in gitops-vms on the given cluster.
 
     Returns None when the API call fails so callers can retry instead of
@@ -865,7 +1088,7 @@ def _list_gitops_vm_names(kubeconfig: str) -> list[str] | None:
             ],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=_bounded_timeout(20, deadline),
             check=False,
             env=env,
         )
@@ -879,14 +1102,22 @@ def _list_gitops_vm_names(kubeconfig: str) -> list[str] | None:
 
 def _drpc_ui_indicates_relocate_complete(drpc_page: DRPCPage, drpc_name: str) -> bool:
     """True when the ACM UI shows DRPC on primary in a post-relocate state."""
-    state = drpc_page.get_drpc_state(drpc_name)
+    try:
+        state = drpc_page.get_drpc_state(drpc_name)
+    except Exception as exc:  # noqa: BLE001 - row may reload mid-relocate
+        print(f"  [relocate-done] UI read failed ({exc}); still waiting")
+        return False
     cluster = state["cluster"].strip()
     status_lower = state["status"].strip().lower()
     if cluster != "ocp-primary":
         return False
     if status_lower in {"relocated", "relocate complete", "healthy"}:
         return True
-    backend = _get_drpc_protected_condition()
+    try:
+        backend = _get_drpc_protected_condition()
+    except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:
+        print(f"  [relocate-done] Backend read failed ({exc}); still waiting")
+        return False
     return backend.get("phase") == "Relocated"
 
 
@@ -926,62 +1157,695 @@ def _wait_for_relocate_secondary_cleared(
     timeout_ms: int = _RELOCATE_COMPLETE_TIMEOUT_MS,
     poll_interval_ms: int = 30_000,
 ) -> None:
-    """Wait until relocate is complete: no VMs on ocp-secondary and DRPC settled on primary.
+    """Wait for source release and settled placement on primary during relocate.
 
-    While VMs remain on ocp-secondary the UI may still show Healthy on ocp-primary
-    (placement moved before workloads).  In that window we keep polling DRPC and
-    secondary VM objects.  Run non-primary cleanup only when VMs are still on the
-    secondary and DRPC shows WaitOnUserToCleanUp / Action needed / Protection error.
+    Run preserving cleanup first. If the source has no workload and DRPC cleanup
+    stops progressing, classify/delete stuck claims, then allow another unchanged
+    window before the narrow #2370 workaround or an opted-in generic wipe.
     """
-    deadline = time.monotonic() + (timeout_ms / 1000)
-    last_cleanup_at = 0.0
+    deadline = time.monotonic() + timeout_ms / 1000
+    last_cleanup_at: float | None = None
+    cleanup_waiting_since: float | None = None
+    cleanup_signature = None
+    recovery = _StagedCleanupRecovery(SECONDARY_KUBECONFIG, "ocp-secondary", drpc_name)
+    backend: dict[str, str] = {}
+    state = {"status": "(unavailable)", "cluster": "(unavailable)"}
+    secondary_vms = None
 
     while time.monotonic() < deadline:
-        if _is_relocate_truly_done(drpc_page, drpc_name):
-            print(
-                "  Relocate settled: no gitops-vms VMs on ocp-secondary "
-                "and DRPC indicates completion on ocp-primary."
+        try:
+            backend = _get_drpc_protected_condition(deadline=deadline)
+            secondary_vms = _list_gitops_vm_names(
+                SECONDARY_KUBECONFIG, deadline=deadline
             )
-            return
-
-        secondary_vms = _list_gitops_vm_names(SECONDARY_KUBECONFIG)
-        state = drpc_page.get_drpc_state(drpc_name)
-        status = state["status"].strip()
-        remaining = max(0, int(deadline - time.monotonic()))
-        if secondary_vms is None:
-            vm_display = "(unknown — oc get vm failed; retrying)"
-        else:
-            vm_display = secondary_vms or "(none)"
-        print(
-            f"  [relocate-wait] secondary_vms={vm_display} "
-            f"dr_status={status!r} cluster={state['cluster']!r} remaining={remaining}s"
-        )
-
-        if (
-            secondary_vms is not None
-            and secondary_vms
-            and _relocate_needs_user_cleanup(drpc_page, status)
-        ):
-            if (time.monotonic() - last_cleanup_at) > 60:
-                print(
-                    f"  VMs still on ocp-secondary with DR status {status!r} "
-                    "— running non-primary cleanup"
+            try:
+                state = drpc_page.get_drpc_state(drpc_name)
+            except Exception as exc:  # noqa: BLE001 - table may reload
+                print(f"  [relocate-wait] UI unavailable ({exc}); using backend")
+                state = {"status": "(unavailable)", "cluster": "(unavailable)"}
+            status = state["status"].strip()
+            progression = (
+                (backend.get("progression") or backend.get("phase") or "")
+                .strip()
+                .lower()
+            )
+            backend_needs_cleanup = progression in {
+                "waitonusertocleanup",
+                "cleaningup",
+                "waitforusertocleanup",
+            }
+            needs_cleanup = backend_needs_cleanup or _relocate_needs_user_cleanup(
+                drpc_page, status
+            )
+            if (
+                secondary_vms == []
+                and state["cluster"].strip() == "ocp-primary"
+                and not needs_cleanup
+                and (
+                    status.lower() in {"relocated", "relocate complete", "healthy"}
+                    or backend.get("phase") == "Relocated"
                 )
-                _run_cleanup_non_primary_cluster(skip_pvcs=True)
-                last_cleanup_at = time.monotonic()
+            ):
+                _bounded_timeout(20, deadline)
+                print("  Relocate settled: source VMs cleared and DRPC on ocp-primary.")
+                return
+
+            now = time.monotonic()
+            print(
+                f"  [relocate-wait] secondary_vms={secondary_vms} "
+                f"dr_status={status!r} progression={progression!r} "
+                f"remaining={max(0, deadline - now):.0f}s"
+            )
+            signature = _drpc_progress_signature(backend)
+            if not backend_needs_cleanup:
+                signature = (status, state["cluster"], *signature)
+            if not needs_cleanup:
+                cleanup_waiting_since = None
+                cleanup_signature = None
+                recovery.reset_window()
+            else:
+                if cleanup_waiting_since is None or signature != cleanup_signature:
+                    cleanup_waiting_since = now
+                    cleanup_signature = signature
+                    recovery.reset_window()
+                if last_cleanup_at is None or (
+                    secondary_vms and now - last_cleanup_at > 60
+                ):
+                    _run_cleanup_non_primary_cluster(
+                        skip_pvcs=True,
+                        expected_source_cluster="ocp-secondary",
+                        deadline=deadline,
+                    )
+                    last_cleanup_at = time.monotonic()
+                    cleanup_waiting_since = last_cleanup_at
+                elif now - cleanup_waiting_since >= _STUCK_PVC_NO_PROGRESS_SECONDS:
+                    recovery.evaluate(backend, deadline=deadline)
+        except _ReleaseDeadlineExpired:
+            break
+        except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:
+            print(f"  [relocate-wait] Backend read failed ({exc}); retrying")
 
         remaining_ms = int((deadline - time.monotonic()) * 1000)
         if remaining_ms <= 0:
             break
         drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
 
-    secondary_vms = _list_gitops_vm_names(SECONDARY_KUBECONFIG)
-    state = drpc_page.get_drpc_state(drpc_name)
     pytest.fail(
         f"Relocate did not complete within {timeout_ms // 1000}s. "
-        f"secondary_vms={secondary_vms}, "
-        f"dr_status={state['status']!r}, cluster={state['cluster']!r}. "
+        f"secondary_vms={secondary_vms}, UI={state!r}, backend={backend!r}. "
         "Check DRPC progression and non-primary cleanup on ocp-secondary."
+    )
+
+
+def _non_primary_cluster_for(expected_cluster: str) -> str:
+    if expected_cluster == "ocp-primary":
+        return "ocp-secondary"
+    if expected_cluster == "ocp-secondary":
+        return "ocp-primary"
+    raise ValueError(f"Unexpected DRPC cluster {expected_cluster!r}")
+
+
+def _non_primary_kubeconfig_for(expected_cluster: str) -> str:
+    """Kubeconfig of the spoke being failed over from."""
+    if expected_cluster == "ocp-secondary":
+        return PRIMARY_KUBECONFIG
+    if expected_cluster == "ocp-primary":
+        return SECONDARY_KUBECONFIG
+    raise ValueError(f"Unexpected DRPC cluster {expected_cluster!r}")
+
+
+def _count_virt_launcher_pods(
+    kubeconfig: str, *, deadline: float | None = None
+) -> int | None:
+    """Number of virt-launcher pods left in gitops-vms, or None if unknown."""
+    env = os.environ.copy()
+    env["KUBECONFIG"] = kubeconfig
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "oc",
+                "get",
+                "pods",
+                "-n",
+                _GITOPS_VMS_NAMESPACE,
+                "-l",
+                "kubevirt.io=virt-launcher",
+                "-o",
+                "name",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_bounded_timeout(20, deadline),
+            check=False,
+            env=env,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return len([line for line in result.stdout.splitlines() if line.strip()])
+
+
+def _gitops_workload_gone(kubeconfig: str, *, deadline: float | None = None) -> bool:
+    """True when that spoke has no VirtualMachines and no virt-launcher pods."""
+    vms = _list_gitops_vm_names(kubeconfig, deadline=deadline)
+    if vms is None or vms:
+        return False
+    return _count_virt_launcher_pods(kubeconfig, deadline=deadline) == 0
+
+
+def _non_primary_vrg_demotion_stuck(
+    kubeconfig: str, drpc_name: str, *, deadline: float | None = None
+) -> bool:
+    """Detect the Ramen demotion bug (RamenDR/ramen#2370).
+
+    After the workload is gone, the demoted VRG can stay Unknown or Secondary
+    with ``DataReady=False`` ("All PVCs ... not ready") and never requeue.
+    Unknown also requires empty ``protectedPVCs``; Secondary is the stall seen
+    on 4.22.13-2. The DRPC stays in ``WaitOnUserToCleanUp``.
+
+    Requires no VMs/virt-launcher pods so this never triggers while the claims
+    are still in use. Any read failure returns False (unknown state).
+    """
+    if not _gitops_workload_gone(kubeconfig, deadline=deadline):
+        return False
+
+    env = os.environ.copy()
+    env["KUBECONFIG"] = kubeconfig
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "oc",
+                "get",
+                "vrg",
+                drpc_name,
+                "-n",
+                _DRPC_NAMESPACE,
+                "-o",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_bounded_timeout(20, deadline),
+            check=False,
+            env=env,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if result.returncode != 0:
+        return False
+    try:
+        vrg = json.loads(result.stdout)
+    except ValueError:
+        return False
+
+    status = vrg.get("status") or {}
+    vrg_state = (status.get("state") or "").strip().lower()
+    if vrg_state not in {"unknown", "secondary"}:
+        return False
+    conditions = {c.get("type"): c for c in status.get("conditions") or []}
+    ready = conditions.get("DataReady") or {}
+    if ready.get("status") != "False":
+        return False
+    message = (ready.get("message") or "").lower()
+    if "all pvcs" not in message:
+        return False
+    # state=Unknown is the original #2370 signature and also requires that no
+    # PVCs are tracked. A VRG reporting state=Secondary with DataReady=False
+    # ("All PVCs not ready") after the workload is gone is the same stall seen
+    # on 4.22.13-2: the old primary keeps its PVCs/DVs, never creates its
+    # VolumeReplication, and the DRPC stays WaitOnUserToCleanUp. For discovered
+    # apps Ramen expects the user to delete the PVCs with the workload, so the
+    # recovery still needs ownership/usage proof for this VRG downstream.
+    if vrg_state == "unknown" and status.get("protectedPVCs"):
+        return False
+    return True
+
+
+def _full_wipe_if_workload_gone(
+    kubeconfig: str,
+    *,
+    expected_source_cluster: str,
+    drpc_name: str = "gitops-vm-protection",
+    deadline: float | None = None,
+) -> bool:
+    """Opt in to storage recovery scoped to the triggering VRG.
+
+    The legacy environment/helper names remain compatible. The recipient proves
+    claim membership and pod absence, and uses conditional DV/PVC/PV mutations.
+    Unknown membership is refused; this never authorizes namespace-wide teardown.
+    """
+    if _PRESERVE_REPLICAS or not _ALLOW_FULL_WIPE:
+        return False
+    if not _gitops_workload_gone(kubeconfig, deadline=deadline):
+        return False
+    print(
+        f"  Workload gone; requesting storage recovery scoped to VRG {drpc_name!r}. "
+        "The recipient must prove ownership and reject mounted claims."
+    )
+    _run_cleanup_non_primary_cluster(
+        skip_pvcs=True,
+        recovery_vrg=drpc_name,
+        expected_source_cluster=expected_source_cluster,
+        deadline=deadline,
+    )
+    return True
+
+
+def _try_full_wipe_for_stuck_vrg(
+    kubeconfig: str,
+    drpc_name: str,
+    *,
+    expected_source_cluster: str,
+    deadline: float | None = None,
+) -> bool:
+    """Recover only proven source-replica storage for the stalled #2370 VRG.
+
+    The downstream scoped recipient validates the VRG identity/state, claim
+    ownership and pod usage before conditional DV/PVC/PV deletion.
+    """
+    if _PRESERVE_REPLICAS or not _FULL_WIPE_ON_STUCK_VRG:
+        return False
+    if not _non_primary_vrg_demotion_stuck(kubeconfig, drpc_name, deadline=deadline):
+        return False
+    print(
+        "  Ramen VRG demotion is stuck (state=Unknown/Secondary, DataReady=False, "
+        f"All PVCs not ready). Requesting storage recovery scoped to {drpc_name!r} "
+        "on the source spoke (Ramen #2370)."
+    )
+    _run_cleanup_non_primary_cluster(
+        skip_pvcs=True,
+        recovery_vrg=drpc_name,
+        expected_source_cluster=expected_source_cluster,
+        deadline=deadline,
+    )
+    return True
+
+
+def _list_stuck_pvcs_on_non_primary(
+    *, expected_source_cluster: str, deadline: float | None = None
+) -> list[str] | None:
+    """Ask the cleanup script which claims it classifies as stuck (read-only).
+
+    Runs ``cleanup-gitops-vms-non-primary.sh --force --skip-pvcs
+    --list-stuck-pvcs``, which deletes nothing. The classification lives in one
+    place (claims in Terminating, or unprotected group members whose
+    VolumeGroupReplication is gone — never a pod-mounted claim), so the test
+    cannot drift from the destructive path. Returns None when the
+    classification could not be produced, so callers never act on unknown
+    state.
+    """
+    repo_root = _repo_root()
+    script_path = repo_root / "scripts" / "cleanup-gitops-vms-non-primary.sh"
+    if not script_path.exists():
+        print(f"  Stuck-PVC fallback skipped: {script_path} not found")
+        return None
+
+    env = os.environ.copy()
+    env["KUBECONFIG"] = HUB_KUBECONFIG
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "bash",
+                str(script_path),
+                "--force",
+                "--skip-pvcs",
+                "--list-stuck-pvcs",
+                "--expected-cluster",
+                expected_source_cluster,
+            ],
+            cwd=repo_root,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=_bounded_timeout(120, deadline),
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"  Stuck-PVC classification failed: {exc}")
+        return None
+    if result.returncode != 0:
+        print(
+            "  Stuck-PVC classification failed "
+            f"(exit={result.returncode}): {(result.stderr or '').strip()[:400]}"
+        )
+        return None
+    return [
+        line.split("=", 1)[1].strip()
+        for line in result.stdout.splitlines()
+        if line.startswith("STUCK_PVC=") and line.split("=", 1)[1].strip()
+    ]
+
+
+class _StuckPvcFallback:
+    """One-shot escalation for PVCs stuck on the failed-over-from spoke.
+
+    Fires only when every condition holds:
+      1. no VirtualMachines and no virt-launcher pods remain on that spoke;
+      2. the DRPC (status, cluster, phase, Protected condition) has been
+         unchanged for ``no_progress_seconds``;
+      3. the cleanup script classifies at least one claim as stuck.
+
+    On success it runs ``--skip-pvcs --cleanup-stuck-pvcs`` exactly once per
+    wait loop, logging the PVC names first. ``attempted`` records that so a
+    later poll never repeats it.
+    """
+
+    def __init__(
+        self,
+        *,
+        non_primary_kubeconfig: str,
+        non_primary_cluster: str,
+        no_progress_seconds: float,
+    ):
+        self.non_primary_kubeconfig = non_primary_kubeconfig
+        self.non_primary_cluster = non_primary_cluster
+        self.no_progress_seconds = no_progress_seconds
+        self.attempted = False
+        self._signature: tuple[str, ...] | None = None
+        self._stable_since = time.monotonic()
+        # The classification shells out to the cleanup script; re-check at most
+        # once every _EVAL_INTERVAL_SECONDS while waiting.
+        self._last_eval_at = float("-inf")
+
+    def note(self, signature: tuple[str, ...]) -> float:
+        """Record the current DR signature; return seconds it has been unchanged."""
+        now = time.monotonic()
+        if signature != self._signature:
+            self._signature = signature
+            self._stable_since = now
+            return 0.0
+        return now - self._stable_since
+
+    def evaluate(self, *, stable_for: float) -> list[str] | None:
+        """Return the stuck PVC names when every condition holds, else None."""
+        if (
+            _PRESERVE_REPLICAS
+            or self.attempted
+            or stable_for < self.no_progress_seconds
+        ):
+            return None
+        now = time.monotonic()
+        if now - self._last_eval_at < _STUCK_PVC_EVAL_INTERVAL_SECONDS:
+            return None
+        self._last_eval_at = now
+        if not _gitops_workload_gone(self.non_primary_kubeconfig):
+            return None
+        stuck = _list_stuck_pvcs_on_non_primary(
+            expected_source_cluster=self.non_primary_cluster
+        )
+        if not stuck:
+            return None
+        return stuck
+
+
+def _drpc_progress_signature(backend: dict[str, str]) -> tuple[str, ...]:
+    """Fields that identify a new backend reconciliation/protection step."""
+    return tuple(
+        backend.get(key, "")
+        for key in (
+            "phase",
+            "progression",
+            "protected",
+            "protected_reason",
+            "protected_message",
+            "no_cluster_data_conflict",
+            "no_cluster_data_conflict_reason",
+        )
+    )
+
+
+class _StagedCleanupRecovery:
+    """After a no-progress window, classify/clean claims, then wait before a wipe."""
+
+    def __init__(self, kubeconfig: str, source_cluster: str, drpc_name: str):
+        self.kubeconfig = kubeconfig
+        self.source_cluster = source_cluster
+        self.drpc_name = drpc_name
+        self.classification_since: float | None = None
+        self.targeted_attempted = False
+        self.escalated = False
+        self.last_eval_at = float("-inf")
+
+    def reset_window(self) -> None:
+        self.classification_since = None
+
+    def evaluate(self, backend: dict[str, str], *, deadline: float) -> None:
+        now = time.monotonic()
+        if (
+            _PRESERVE_REPLICAS
+            or self.escalated
+            or _drpc_blocker_is_kube_objects(backend)
+            or now - self.last_eval_at < _STUCK_PVC_EVAL_INTERVAL_SECONDS
+        ):
+            return
+        self.last_eval_at = now
+        if not _gitops_workload_gone(self.kubeconfig, deadline=deadline):
+            return
+        stuck_pvcs = []
+        if _STUCK_PVC_FALLBACK_ENABLED and not self.targeted_attempted:
+            stuck_pvcs = _list_stuck_pvcs_on_non_primary(
+                expected_source_cluster=self.source_cluster, deadline=deadline
+            )
+        if stuck_pvcs is None:
+            return
+        if self.classification_since is None:
+            # Classification may be slow; the next window starts at completion.
+            self.classification_since = time.monotonic()
+        if stuck_pvcs:
+            print(f"  Targeted cleanup on {self.source_cluster}: {stuck_pvcs}")
+            _run_cleanup_non_primary_cluster(
+                skip_pvcs=True,
+                cleanup_stuck_pvcs=True,
+                expected_source_cluster=self.source_cluster,
+                deadline=deadline,
+            )
+            self.targeted_attempted = True
+            self.classification_since = time.monotonic()
+        elif (
+            time.monotonic() - self.classification_since
+            >= _STUCK_PVC_NO_PROGRESS_SECONDS
+        ):
+            self.escalated = _try_full_wipe_for_stuck_vrg(
+                self.kubeconfig,
+                self.drpc_name,
+                expected_source_cluster=self.source_cluster,
+                deadline=deadline,
+            ) or _full_wipe_if_workload_gone(
+                self.kubeconfig,
+                drpc_name=self.drpc_name,
+                expected_source_cluster=self.source_cluster,
+                deadline=deadline,
+            )
+
+
+def _wait_for_failover_cleanup_release(
+    drpc_page: DRPCPage,
+    drpc_name: str,
+    *,
+    non_primary_kubeconfig: str,
+    non_primary_cluster: str,
+    timeout_ms: int = _FAILOVER_CLEANUP_TIMEOUT_MS,
+    poll_interval_ms: int = 30_000,
+) -> None:
+    """Drive source release within one deadline, using backend evidence first.
+
+    Run preserving cleanup once. Escalate only while cleanup remains required
+    and its progress signature has been unchanged for the configured window.
+    Classify stuck claims first, retrying unavailable reads at a bounded interval.
+    Targeted deletion is one-shot. A full wipe requires another unchanged window
+    after classification/targeted deletion; target kube-object blockers exclude both.
+    """
+    deadline = time.monotonic() + timeout_ms / 1000
+    first_cleanup_at: float | None = None
+    cleanup_signature = None
+    cleanup_attempted = False
+    recovery = _StagedCleanupRecovery(
+        non_primary_kubeconfig, non_primary_cluster, drpc_name
+    )
+    backend: dict[str, str] = {}
+    state = {"status": "(unavailable)", "cluster": "(unavailable)"}
+    source_vms = None
+    released = {"failedover", "relocated", "completed", "deployed"}
+    cleanup_states = {"waitonusertocleanup", "cleaningup", "waitforusertocleanup"}
+
+    while time.monotonic() < deadline:
+        try:
+            backend = _get_drpc_protected_condition(deadline=deadline)
+            progression = (
+                backend.get("progression") or backend.get("phase") or ""
+            ).strip()
+            if progression.lower() in released:
+                _bounded_timeout(20, deadline)
+                print(f"  Failover released by Ramen (progression={progression!r}).")
+                return
+
+            needs_cleanup = progression.lower() in cleanup_states
+            # A missing UI row must not veto authoritative backend cleanup.
+            status = "(backend cleanup)"
+            if not needs_cleanup:
+                try:
+                    state = drpc_page.get_drpc_state(drpc_name)
+                    status = state["status"].strip()
+                    needs_cleanup = status.lower() in {
+                        "waitonusertocleanup",
+                        "action needed",
+                        "protection error",
+                    } or drpc_page.is_protection_error_status(status)
+                except Exception as exc:  # noqa: BLE001 - UI row may reload
+                    print(f"  [failover-wait] UI unavailable ({exc}); retrying")
+                    status = "(unavailable)"
+            _bounded_timeout(20, deadline)
+            source_vms = _list_gitops_vm_names(
+                non_primary_kubeconfig, deadline=deadline
+            )
+            signature = (status, *_drpc_progress_signature(backend))
+            now = time.monotonic()
+            print(
+                f"  [failover-wait] progression={progression!r} dr_status={status!r} "
+                f"source_vms={source_vms} remaining={max(0, deadline - now):.0f}s"
+            )
+            if not needs_cleanup:
+                first_cleanup_at = None
+                cleanup_signature = None
+                recovery.reset_window()
+            elif signature != cleanup_signature or first_cleanup_at is None:
+                cleanup_signature = signature
+                first_cleanup_at = now
+                recovery.reset_window()
+
+            if needs_cleanup and not cleanup_attempted:
+                _run_cleanup_non_primary_cluster(
+                    skip_pvcs=True,
+                    expected_source_cluster=non_primary_cluster,
+                    deadline=deadline,
+                )
+                cleanup_attempted = True
+                first_cleanup_at = time.monotonic()
+            elif (
+                needs_cleanup
+                and first_cleanup_at is not None
+                and now - first_cleanup_at >= _STUCK_PVC_NO_PROGRESS_SECONDS
+            ):
+                recovery.evaluate(backend, deadline=deadline)
+        except _ReleaseDeadlineExpired:
+            break
+        except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:
+            print(f"  Backend read failed ({exc}); retrying within release deadline")
+
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            break
+        drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
+
+    pytest.fail(
+        "Failover did not leave WaitOnUserToCleanUp within "
+        f"{timeout_ms // 1000}s. Last observed backend={backend!r}, "
+        f"UI={state!r}, source_vms={source_vms!r}. "
+        "Check the DRPC Protected message and the non-primary cleanup output."
+    )
+
+
+def _wait_for_failover_terminal_status(
+    drpc_page: DRPCPage,
+    drpc_name: str,
+    *,
+    expected_cluster: str = "ocp-secondary",
+    timeout_ms: int = 900_000,
+    poll_interval_ms: int = 15_000,
+    cleanup_grace_seconds: float = 60.0,
+) -> None:
+    """Wait for the terminal post-failover UI status, tolerating VRG settling.
+
+    After the non-primary cleanup Ramen can briefly report
+    ``WaitOnUserToCleanUp`` again (or the target VRG can stay in
+    ``Replicating`` for one 5-minute snapshot cycle). Those are transitional,
+    not failures: keep polling instead of tripping on the first unexpected
+    label. If Ramen asks for source cleanup again, drive one additional
+    cleanup pass -- the initial pass was already run by
+    ``_wait_for_failover_cleanup_release`` before this wait.
+    """
+    deadline = time.monotonic() + (timeout_ms / 1000)
+    cleanup_runs = 0
+    # Give the initial cleanup pass (run by _wait_for_failover_cleanup_release)
+    # time to settle before considering a second one.
+    last_cleanup_at = time.monotonic()
+    last_reported: tuple[str, str, str] | None = None
+    backend: dict[str, str] = {}
+
+    while time.monotonic() < deadline:
+        try:
+            state = drpc_page.get_drpc_state(drpc_name)
+        except Exception as exc:  # noqa: BLE001 - table can reload mid-failover
+            print(f"  [failover-terminal] DRPC row read failed ({exc}); retrying")
+            drpc_page.page.wait_for_timeout(poll_interval_ms)
+            continue
+        status = state["status"].strip()
+        cluster = state["cluster"].strip()
+        try:
+            backend = _get_drpc_protected_condition(deadline=deadline)
+        except _ReleaseDeadlineExpired:
+            break
+        except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:
+            print(f"  [failover-terminal] Backend read failed ({exc}); retrying")
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0:
+                drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
+            continue
+        progression = (backend.get("progression") or backend.get("phase") or "").strip()
+        progression_lower = progression.lower()
+
+        report = (status, cluster, progression)
+        if report != last_reported:
+            remaining = max(0, int(deadline - time.monotonic()))
+            print(
+                f"  [failover-terminal] status={status!r} cluster={cluster!r} "
+                f"progression={progression!r} remaining={remaining}s"
+            )
+            last_reported = report
+
+        if cluster == expected_cluster and _FAILOVER_TERMINAL_STATUS_RE.search(status):
+            return
+
+        needs_cleanup = (
+            _FAILOVER_CLEANUP_STATUS_RE.search(status) is not None
+            or progression_lower
+            in {"waitonusertocleanup", "cleaningup", "waitforusertocleanup"}
+            or drpc_page.is_protection_error_status(status)
+        )
+        if (
+            needs_cleanup
+            and cleanup_runs == 0
+            and (time.monotonic() - last_cleanup_at) > cleanup_grace_seconds
+        ):
+            print(
+                "  [failover-terminal] Ramen is still asking for non-primary "
+                "cleanup — running it once more"
+            )
+            _run_cleanup_non_primary_cluster(
+                skip_pvcs=True,
+                expected_source_cluster=_non_primary_cluster_for(expected_cluster),
+                deadline=deadline,
+            )
+            cleanup_runs += 1
+            last_cleanup_at = time.monotonic()
+
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            break
+        drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
+
+    try:
+        state = drpc_page.get_drpc_state(drpc_name)
+    except Exception:  # noqa: BLE001 - already failing; report best-effort state
+        state = {"status": "(unreadable)", "cluster": "(unreadable)"}
+    pytest.fail(
+        f"DRPC '{drpc_name}' did not reach a terminal failover status on "
+        f"'{expected_cluster}' within {timeout_ms // 1000}s: "
+        f"status={state['status']!r} cluster={state['cluster']!r} "
+        f"progression={(backend.get('progression') or backend.get('phase'))!r} "
+        f"source_vms={_list_gitops_vm_names(_non_primary_kubeconfig_for(expected_cluster))}. "
+        "Check the DRPC Protected message and the non-primary cleanup output."
     )
 
 
@@ -990,7 +1854,8 @@ def _wait_for_drpc_healthy_with_recovery(
     drpc_name: str,
     *,
     expected_cluster: str,
-    cleanup_skip_pvcs: bool = False,
+    cleanup_skip_pvcs: bool = True,
+    allow_stuck_pvc_cleanup: bool = False,
     timeout_ms: int = 1_800_000,
 ):
     """Wait for Healthy DR status, running cleanup when protection/action-needed appears.
@@ -1000,22 +1865,61 @@ def _wait_for_drpc_healthy_with_recovery(
     cleaned and reconciliation completes.
 
     cleanup_skip_pvcs: when True, DV/VM-owned and VGR-protected PVC/PV deletion is
-    skipped during recovery cleanup, but standalone additionalPvcDisks leftovers are
-    still removed. Must be True after failover (former primary) and during relocate
-    (secondary) so Ramen can finish VGR demotion/promotion.
+    skipped during recovery cleanup, but unmanaged leftovers are still removed.
+    Must be True after failover (former primary) and during relocate (secondary)
+    so Ramen can finish VGR demotion/promotion.
+
+    allow_stuck_pvc_cleanup: enable the one-shot _StuckPvcFallback for claims the
+    cleanup script classifies as stuck. Only the post-failover/relocate waits
+    enable it; the periodic cleanup itself never deletes still-demoting replicas.
     """
     poll_interval_ms = 30_000
     deadline = time.monotonic() + (timeout_ms / 1000)
     last_cleanup_at = 0.0
+    cleanup_started_at: float | None = None
+    cleanup_signature = None
+    full_wipe_attempted = False
+    stuck_fallback = None
+    if (
+        allow_stuck_pvc_cleanup
+        and _STUCK_PVC_FALLBACK_ENABLED
+        and not _PRESERVE_REPLICAS
+    ):
+        stuck_fallback = _StuckPvcFallback(
+            non_primary_kubeconfig=_non_primary_kubeconfig_for(expected_cluster),
+            non_primary_cluster=_non_primary_cluster_for(expected_cluster),
+            no_progress_seconds=_STUCK_PVC_NO_PROGRESS_SECONDS,
+        )
 
+    state = {"status": "(unavailable)", "cluster": "(unavailable)"}
+    backend: dict[str, str] = {}
+    last_read_error = None
     while time.monotonic() < deadline:
-        state = drpc_page.get_drpc_state(drpc_name)
+        try:
+            state = drpc_page.get_drpc_state(drpc_name)
+        except Exception as exc:  # noqa: BLE001 - row may reload mid-DR
+            last_read_error = str(exc)
+            print(f"  [healthy-wait] UI read failed ({exc}); retrying")
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0:
+                drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
+            continue
         status = state["status"].strip()
         status_lower = status.lower()
         cluster = state["cluster"].strip()
 
+        try:
+            backend = _get_drpc_protected_condition(deadline=deadline)
+        except _ReleaseDeadlineExpired:
+            break
+        except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:
+            last_read_error = str(exc)
+            print(f"  [healthy-wait] Backend read failed ({exc}); retrying")
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0:
+                drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
+            continue
         if cluster == expected_cluster and status_lower == "healthy":
-            backend = _get_drpc_protected_condition()
             if backend["protected"] == "True":
                 phase = backend.get("phase", "")
                 # Settled phases: Relocated (after relocate) or Deployed (fresh/no action)
@@ -1048,10 +1952,69 @@ def _wait_for_drpc_healthy_with_recovery(
             "protection error",
         } or drpc_page.is_protection_error_status(status)
 
-        if needs_cleanup and (time.monotonic() - last_cleanup_at) > 60:
-            print(f"DR status {status!r} on {cluster!r} — running non-primary cleanup")
-            _run_cleanup_non_primary_cluster(skip_pvcs=cleanup_skip_pvcs)
-            last_cleanup_at = time.monotonic()
+        if needs_cleanup:
+            now = time.monotonic()
+            signature = (status_lower, cluster, *_drpc_progress_signature(backend))
+            if cleanup_started_at is None or signature != cleanup_signature:
+                cleanup_started_at = now
+                cleanup_signature = signature
+            elif (
+                cleanup_skip_pvcs
+                and not _drpc_blocker_is_kube_objects(backend)
+                and not full_wipe_attempted
+                and (now - cleanup_started_at) >= _STUCK_PVC_NO_PROGRESS_SECONDS
+            ):
+                if _try_full_wipe_for_stuck_vrg(
+                    _non_primary_kubeconfig_for(expected_cluster),
+                    drpc_name,
+                    expected_source_cluster=_non_primary_cluster_for(expected_cluster),
+                ):
+                    full_wipe_attempted = True
+                    last_cleanup_at = now
+            if (now - last_cleanup_at) > 60:
+                print(
+                    f"DR status {status!r} on {cluster!r} — running non-primary cleanup"
+                )
+                _run_cleanup_non_primary_cluster(
+                    skip_pvcs=cleanup_skip_pvcs,
+                    expected_source_cluster=_non_primary_cluster_for(expected_cluster),
+                )
+                last_cleanup_at = now
+        else:
+            cleanup_started_at = None
+            cleanup_signature = None
+
+        if stuck_fallback is not None:
+            stable_for = stuck_fallback.note(
+                (
+                    status_lower,
+                    cluster,
+                    *_drpc_progress_signature(backend),
+                )
+            )
+            action_needed = needs_cleanup or backend.get("protected") == "False"
+            if action_needed and _drpc_blocker_is_kube_objects(backend):
+                print(
+                    "  DRPC is blocked on kube-object protection; not escalating "
+                    "to --cleanup-stuck-pvcs."
+                )
+                action_needed = False
+            if action_needed:
+                stuck_pvcs = stuck_fallback.evaluate(stable_for=stable_for)
+                if stuck_pvcs:
+                    print(
+                        f"DRPC '{drpc_name}' unchanged for {stable_for:.0f}s with no "
+                        f"workload left on {stuck_fallback.non_primary_cluster} — "
+                        "running one-shot --cleanup-stuck-pvcs for: "
+                        + ", ".join(stuck_pvcs)
+                    )
+                    _run_cleanup_non_primary_cluster(
+                        skip_pvcs=True,
+                        cleanup_stuck_pvcs=True,
+                        expected_source_cluster=stuck_fallback.non_primary_cluster,
+                    )
+                    stuck_fallback.attempted = True
+                    last_cleanup_at = time.monotonic()
 
         remaining_ms = int((deadline - time.monotonic()) * 1000)
         if remaining_ms <= 0:
@@ -1061,6 +2024,7 @@ def _wait_for_drpc_healthy_with_recovery(
     pytest.fail(
         f"DRPC '{drpc_name}' did not reach a settled state on cluster "
         f"'{expected_cluster}' within {timeout_ms // 1000}s. "
+        f"Last observed UI={state!r}, backend={backend!r}, read_error={last_read_error!r}. "
         "Check DRPC Protected condition and backend VRG/Ceph mirroring status."
     )
 
@@ -1098,7 +2062,7 @@ def _run_force_full_sanity_dr_flow(
     try:
         drpc_page.assert_drpc(
             drpc_name,
-            expected_policy="2m-vm",
+            expected_policy=_VM_DRPOLICY,
             expected_cluster="ocp-primary",
         )
         drpc_page.assert_drpc_actions_menu(drpc_name)
@@ -1125,16 +2089,17 @@ def _run_force_full_sanity_dr_flow(
         except AssertionError:
             pass
 
-        post_progress_state = drpc_page.get_drpc_state(drpc_name)
-        post_progress_status = post_progress_state["status"].strip().lower()
-        if post_progress_status in {
-            "waitonusertocleanup",
-            "action needed",
-            "protection error",
-        }:
-            _run_cleanup_non_primary_cluster(skip_pvcs=True)
-
-        drpc_page.wait_for_failover_complete_state(
+        # Ramen can go FailingOver -> WaitOnUserToCleanUp without the UI ever
+        # showing FailedOver. Drive the non-primary cleanup first; the terminal
+        # wait below tolerates the VRG settle window after it.
+        _wait_for_failover_cleanup_release(
+            drpc_page,
+            drpc_name,
+            non_primary_kubeconfig=PRIMARY_KUBECONFIG,
+            non_primary_cluster="ocp-primary",
+        )
+        _wait_for_failover_terminal_status(
+            drpc_page,
             drpc_name,
             expected_cluster="ocp-secondary",
             timeout_ms=900_000,
@@ -1151,6 +2116,7 @@ def _run_force_full_sanity_dr_flow(
             drpc_name,
             expected_cluster="ocp-secondary",
             cleanup_skip_pvcs=True,
+            allow_stuck_pvc_cleanup=True,
             timeout_ms=_DRPC_HEALTHY_TIMEOUT_MS,
         )
         _assert_managed_clusters_available()
@@ -1190,6 +2156,7 @@ def _run_force_full_sanity_dr_flow(
             f"{state_before_relocate['status']!r}"
         )
 
+        _require_hammerdb_oltp_recording(force=True)
         drpc_page.open_relocate_dialog(drpc_name)
         drpc_page.assert_relocate_dialog_contents()
         _save_hammerdb_baseline_snapshot(phase="relocate")
@@ -1221,6 +2188,7 @@ def _run_force_full_sanity_dr_flow(
             drpc_name,
             expected_cluster="ocp-primary",
             cleanup_skip_pvcs=True,
+            allow_stuck_pvc_cleanup=True,
             timeout_ms=_DRPC_HEALTHY_TIMEOUT_MS,
         )
         _assert_managed_clusters_available()
@@ -1258,10 +2226,11 @@ def _require_ui_credentials():
 
 
 def _wait_until_hammerdb_oltp_ready(snapshot_root: Path) -> None:
-    """Poll snapshots until every VM has a fresh audit trail and populated TPC-C."""
+    """Poll until every VM passes readiness and advances TPC-C between samples."""
     deadline = time.monotonic() + _HAMMERDB_OLTP_SETTLE_TIMEOUT_SECONDS
     last_error = "HammerDB OLTP did not become ready (no snapshot collected yet)"
     attempt = 0
+    previous_snapshot_dir = None
     collect_cap = float(os.getenv("RAMENDR_DR_COLLECT_TIMEOUT_SECONDS", "600"))
     while True:
         remaining = deadline - time.monotonic()
@@ -1292,11 +2261,13 @@ def _wait_until_hammerdb_oltp_ready(snapshot_root: Path) -> None:
             try:
                 assert_all_hammerdb_snapshots_ready(
                     snapshot_dir,
+                    previous_snapshot_dir=previous_snapshot_dir,
                     max_age_sec=_HAMMERDB_OLTP_FRESHNESS_MAX_AGE_SECONDS,
                 )
                 return
             except AssertionError as exc:
                 last_error = str(exc)
+            previous_snapshot_dir = snapshot_dir
         else:
             last_error = (
                 f"snapshot collect failed:\n{collected.stdout}\n{collected.stderr}"
@@ -1311,34 +2282,21 @@ def _wait_until_hammerdb_oltp_ready(snapshot_root: Path) -> None:
     )
 
 
-def _require_hammerdb_oltp_recording() -> None:
+def _require_hammerdb_oltp_recording(*, force: bool = False) -> None:
     """Fail fast when the UI DR test runs without live HammerDB writers."""
     if not hammerdb_mode_active() or _SKIP_DR_TIMESTAMP_VALIDATION:
         return
-    if _hammerdb_oltp_started:
+    if _hammerdb_oltp_started and not force:
         return
     with tempfile.TemporaryDirectory(prefix="hammerdb-oltp-check-") as raw:
-        dest = Path(raw)
-        collected = collect_db_snapshot(
-            kubeconfig=HUB_KUBECONFIG,
-            out_dir=dest,
-            skip_audit_refresh=True,
-            status_only=True,
-        )
         try:
-            assert collected.returncode == 0, (
-                "Could not collect HammerDB snapshots to verify OLTP is recording.\n"
-                f"stdout:\n{collected.stdout}\n"
-                f"stderr:\n{collected.stderr}"
-            )
-            assert_all_hammerdb_snapshots_ready(
-                dest, max_age_sec=_HAMMERDB_OLTP_FRESHNESS_MAX_AGE_SECONDS
-            )
-        except AssertionError as exc:
+            _wait_until_hammerdb_oltp_ready(Path(raw))
+        except pytest.fail.Exception as exc:
+            if _hammerdb_oltp_started:
+                raise
             pytest.fail(
-                "HammerDB OLTP is not recording. Run test_hammerdb_oltp_ready_before_dr "
-                "first, or ./scripts/dr-validation/start-hammerdb-load-incluster.sh.\n"
-                f"{exc}"
+                f"{exc}\nRun test_hammerdb_oltp_ready_before_dr first, or "
+                "./scripts/dr-validation/start-hammerdb-load-incluster.sh."
             )
 
 
@@ -1369,7 +2327,10 @@ def stop_hammerdb_load_after_sanity():
 @pytest.mark.requires_stage
 @pytest.mark.skipif(
     not has_vm_drpc(),
-    reason="Partner variants do not deploy 2m-vm / gitops-vm-protection",
+    reason=(
+        "Partner variants do not deploy the VM DRPolicy "
+        f"({_VM_DRPOLICY}) / gitops-vm-protection"
+    ),
 )
 @pytest.mark.usefixtures("stop_hammerdb_load_after_sanity")
 class TestUiSanity:
@@ -1443,7 +2404,7 @@ class TestUiSanity:
             # --- Policies tab ---
             drpc_page.navigate_policies_tab()
             drpc_page.assert_drpolicy(
-                "2m-vm",
+                _VM_DRPOLICY,
                 expected_status="Validated",
                 expected_applications="1 Application",
             )
@@ -1451,8 +2412,9 @@ class TestUiSanity:
             # --- Protected applications tab ---
             drpc_page.navigate_protected_applications_tab()
             state = drpc_page.get_drpc_state("gitops-vm-protection")
-            assert state["policy"] == "2m-vm", (
-                f"DRPC 'gitops-vm-protection' policy mismatch: {state['policy']!r}"
+            assert state["policy"] == _VM_DRPOLICY, (
+                f"DRPC 'gitops-vm-protection' policy mismatch: {state['policy']!r} "
+                f"(expected {_VM_DRPOLICY!r})"
             )
 
             drpc_backend = _get_drpc_protected_condition()
@@ -1566,7 +2528,7 @@ class TestUiSanity:
 
                 drpc_page.assert_drpc(
                     "gitops-vm-protection",
-                    expected_policy="2m-vm",
+                    expected_policy=_VM_DRPOLICY,
                     expected_cluster="ocp-primary",
                 )
                 drpc_page.assert_drpc_actions_menu("gitops-vm-protection")
@@ -1618,19 +2580,18 @@ class TestUiSanity:
                 except AssertionError:
                     pass
 
-                # If failover is stuck in action-needed/progress states, run cleanup.
-                post_progress_state = drpc_page.get_drpc_state("gitops-vm-protection")
-                post_progress_status = post_progress_state["status"].strip().lower()
-                if post_progress_status in {
-                    "waitonusertocleanup",
-                    "action needed",
-                    "protection error",
-                }:
-                    _run_cleanup_non_primary_cluster(skip_pvcs=True)
-
             if run_failover_phase:
                 # --- Wait for failover completion + healthy (up to 15 minutes) ---
-                drpc_page.wait_for_failover_complete_state(
+                # Drive cleanup before waiting for a terminal UI status: Ramen
+                # can skip the FailedOver label and park in WaitOnUserToCleanUp.
+                _wait_for_failover_cleanup_release(
+                    drpc_page,
+                    "gitops-vm-protection",
+                    non_primary_kubeconfig=PRIMARY_KUBECONFIG,
+                    non_primary_cluster="ocp-primary",
+                )
+                _wait_for_failover_terminal_status(
+                    drpc_page,
                     "gitops-vm-protection",
                     expected_cluster="ocp-secondary",
                     timeout_ms=900_000,
@@ -1649,6 +2610,7 @@ class TestUiSanity:
                     "gitops-vm-protection",
                     expected_cluster="ocp-secondary",
                     cleanup_skip_pvcs=True,
+                    allow_stuck_pvc_cleanup=True,
                     timeout_ms=_DRPC_HEALTHY_TIMEOUT_MS,
                 )
 
@@ -1690,6 +2652,7 @@ class TestUiSanity:
                 )
 
                 # --- Relocate from secondary back to primary ---
+                _require_hammerdb_oltp_recording(force=True)
                 drpc_page.open_relocate_dialog("gitops-vm-protection")
                 drpc_page.assert_relocate_dialog_contents()
                 _save_hammerdb_baseline_snapshot(phase="relocate")
@@ -1726,6 +2689,7 @@ class TestUiSanity:
                 "gitops-vm-protection",
                 expected_cluster="ocp-primary",
                 cleanup_skip_pvcs=True,
+                allow_stuck_pvc_cleanup=True,
                 timeout_ms=_DRPC_HEALTHY_TIMEOUT_MS,
             )
             _assert_managed_clusters_available()
