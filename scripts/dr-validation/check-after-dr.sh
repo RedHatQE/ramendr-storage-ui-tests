@@ -39,7 +39,19 @@ echo "=============================================="
 echo ""
 
 ensure_hub_kubeconfig
-MAX_RPO_SECONDS="$(dr_validation_max_rpo_seconds)"
+RPO_THRESHOLD="$(dr_validation_rpo_threshold)"
+mkdir -p "$AFTER_DIR"
+printf '%s\n' "$RPO_THRESHOLD" > "$AFTER_DIR/rpo-threshold.json"
+read -r MAX_RPO_SECONDS RPO_VERIFIED < <(python3 -c '
+import json,sys
+value=json.loads(sys.argv[1]); print(value["seconds"], str(value["verified"]).lower())
+' "$RPO_THRESHOLD")
+if [[ "$RPO_VERIFIED" != "true" ]]; then
+  err "Overall: INCONCLUSIVE — applicable DRPolicy RPO threshold could not be verified. Set a deliberate DR_VALIDATION_MAX_RPO_SECONDS override or restore policy lookup."
+  printf '%s\n' "Overall: INCONCLUSIVE — unverified RPO threshold: $RPO_THRESHOLD" > "$SUMMARY"
+  exit 2
+fi
+echo "RPO threshold provenance: $RPO_THRESHOLD"
 PRIMARY="$(determine_primary_cluster)"
 [[ -z "$PRIMARY" ]] && PRIMARY="(unknown)"
 echo "Current primary cluster: ${PRIMARY}"
@@ -87,6 +99,7 @@ overall_fail=0
   echo "Time (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "Primary:    ${PRIMARY}"
   echo "RPO max:    ${MAX_RPO_SECONDS}s"
+  echo "RPO provenance: ${RPO_THRESHOLD}"
   echo "Baseline:   ${BASELINE_DIR:-none}"
   echo "After:      ${AFTER_DIR}"
   echo ""

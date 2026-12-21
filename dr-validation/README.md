@@ -60,10 +60,11 @@ row-count drops as data loss, and live TPC-C needs FK-consistent rows.
 
 A **PASS** means audit sequence continuity, no TPC-C row-count regression vs baseline
 on any supported platform (PostgreSQL or SQL Server),
-and RPO within the selected threshold: DRPolicy `schedulingInterval` when lookup
-succeeds, an explicit `DR_VALIDATION_MAX_RPO_SECONDS` override, or
-`DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` (default 300) when lookup fails.
-A PASS using the fallback does not establish compliance with the policy interval.
+and RPO within a verified DRPC-referenced DRPolicy `schedulingInterval` or an
+explicit `DR_VALIDATION_MAX_RPO_SECONDS` override. Missing policy references and
+unreadable intervals return **INCONCLUSIVE (exit 2)**, with provenance in
+`rpo-threshold.json` and the summary. The numeric fallback is diagnostic only and
+cannot authorize PASS.
 
 | Path | Purpose |
 |------|---------|
@@ -170,10 +171,13 @@ replicated with the protected KubeVirt workload.
 A **PASS** means no missing sequence numbers, no parse errors, and no RPO threshold breach.
 Sequence gaps imply lost writes (RPO breach); the checker estimates an upper bound as
 `gap * interval` seconds and fails when that estimate is greater than the DRPolicy
-`schedulingInterval` (read from `5m-vm`; default `300` seconds / 5 minutes).
+`schedulingInterval` (read from the DRPC's referenced policy; `5m-vm` commonly uses
+`300` seconds / 5 minutes).
 Set `DR_VALIDATION_MAX_RPO_SECONDS` only to override the policy-derived threshold.
-When policy lookup fails, `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` defaults to 300;
-a PASS against that fallback does not establish policy-interval compliance.
+When policy lookup fails, `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` defaults to 300
+for diagnostic provenance; the wrapper returns INCONCLUSIVE (exit 2), not PASS.
+The DRPolicy must come from the DRPC reference; a configured default policy does
+not establish the applicable threshold.
 
 ## Components
 
@@ -201,8 +205,8 @@ a PASS against that fallback does not establish policy-interval compliance.
 | `DR_VALIDATION_STATUS_MAX_AGE_SEC` | `300` | Max audit age for `status-hammerdb.sh` freshness check (not used with `--schema-only`) |
 | `DR_VALIDATION_LOG_PATH` | `/var/lib/ramendr-dr-validation/timestamps.log` | Log on VM |
 | `DR_VALIDATION_INTERVAL` | `10.0` | Seconds between records |
-| `DR_VALIDATION_MAX_RPO_SECONDS` | DRPolicy `schedulingInterval` when available | Explicit RPO override; otherwise use policy lookup, then the fallback below. PASS against a fallback does not establish policy-interval compliance. |
-| `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` | `300` | RPO threshold when policy lookup fails and no explicit override is set; PASS only establishes compliance with this fallback. |
+| `DR_VALIDATION_MAX_RPO_SECONDS` | DRPolicy `schedulingInterval` when available | Explicit RPO override; otherwise require verified DRPC policy lookup. Missing lookup returns INCONCLUSIVE (exit 2). |
+| `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` | `300` | Diagnostic threshold when policy lookup fails; never authorizes PASS. Provenance is written to `rpo-threshold.json`. |
 | `RAMENDR_SANITY_MAX_RTO_SECONDS` | `1200` | UI sanity test: fail when measured failover/relocate RTO exceeds this limit |
 | `RAMENDR_SANITY_RTO_WARN_SECONDS` | `900` | UI sanity test: log a warning when RTO exceeds this threshold (still below hard limit) |
 | `DR_VALIDATION_SNAPSHOT_KEEP` | `1` | Auto-snapshot dirs to retain (latest only; `latest` symlink always points at current baseline) |

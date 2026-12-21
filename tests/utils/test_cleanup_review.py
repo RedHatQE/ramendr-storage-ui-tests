@@ -180,7 +180,7 @@ def test_retain_pv_cleanup_failure_is_retryable_after_pvc_disappears(shell):
     )
     state.write_text(json.dumps(s))
     r = run(
-        "mark_pvs_for_cleanup claim && cleanup_stuck_leftover_pvcs claim && cleanup_pvs_for_claims claim"
+        "mark_pvs_for_cleanup claim && cleanup_unmanaged_pvcs claim && cleanup_pvs_for_claims claim"
     )
     assert r.returncode != 0
     s = json.loads(state.read_text())
@@ -355,7 +355,9 @@ def test_selected_pv_requires_matching_uid_and_released_phase(shell, claims, cas
     data["pvs"] = [pv]
     state.write_text(json.dumps(data))
     result = run(f'cleanup_pvs_for_claims "{claims}"')
-    assert result.returncode == 0, result.stderr
+    assert (result.returncode == 0) is (case not in {"bound", "pending"}), result.stderr
+    if case in {"bound", "pending"}:
+        assert "cleanup deferred" in result.stderr
     data = json.loads(state.read_text())
     deleted = case in {"matching", "failed", "empty-phase"}
     assert (data["pvs"] == []) is deleted
@@ -393,3 +395,117 @@ def test_mark_fails_without_verified_live_claim_uid(shell):
         c[0] in {"label", "delete", "patch"}
         for c in json.loads(state.read_text())["calls"]
     )
+
+
+def test_deferred_pv_cleanup_requires_retry_after_release(shell):
+    state, run, _ = shell
+    data = json.loads(state.read_text())
+    data["pvs"] = [_pv("selected", "claim", True, phase="Bound")]
+    state.write_text(json.dumps(data))
+    result = run('cleanup_pvs_for_claims ""')
+    assert result.returncode != 0 and "cleanup deferred" in result.stderr
+    data = json.loads(state.read_text())
+    assert not any(c[:2] == ["delete", "pv"] for c in data["calls"])
+    data["pvs"][0]["status"]["phase"] = "Released"
+    state.write_text(json.dumps(data))
+    assert run('cleanup_pvs_for_claims ""').returncode == 0
+    assert json.loads(state.read_text())["pvs"] == []
+
+
+def test_stuck_classification_keeps_snapshot_identity(shell):
+    state, run, _ = shell
+    data = json.loads(state.read_text())
+    data["pvcs"] = [
+        {
+            "metadata": {
+                "name": "claim",
+                "uid": "classified-uid",
+                "resourceVersion": "7",
+                "deletionTimestamp": "now",
+            }
+        }
+    ]
+    state.write_text(json.dumps(data))
+    result = run('list_stuck_pvcs "" "" identities')
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "name": "claim",
+        "uid": "classified-uid",
+        "resourceVersion": "7",
+    }
+
+
+@pytest.mark.parametrize("exit_code", [0, 17])
+def test_concurrent_invocations_keep_credentials_private(tmp_path, exit_code):
+    # Exercise the production initialization and kubeconfig acquisition, with two
+    # hubs returning different dummy credentials for the same spoke name.
+    prefix = CLEANUP.read_text().split("# Main execution starts here", 1)[0]
+    prefix = prefix.replace('source "${REPO_ROOT}/scripts/lib/drpc-guards.sh"', ":")
+    acquire = FUNCTIONS.split("# Function to list VM-related resources", 1)[0]
+    script = tmp_path / "acquire.sh"
+    script.write_text(
+        prefix
+        + acquire
+        + """
+get_cluster_kubeconfig ocp-secondary >/dev/null
+printf '%s\\n' "$KUBECONFIG"
+read -r _
+exit "${TEST_EXIT:-0}"
+"""
+    )
+    fake = tmp_path / "oc"
+    fake.write_text(
+        "#!"
+        + sys.executable
+        + """
+import base64, os, sys
+from pathlib import Path
+args=sys.argv[1:]
+if args[:2] == ['get', 'secret']:
+    print(base64.b64encode(os.environ['TEST_HUB'].encode()).decode())
+else:
+    path=next(a.split('=',1)[1] for a in args if a.startswith('--kubeconfig='))
+    sys.exit(0 if Path(path).read_text().strip() == os.environ['TEST_HUB'] else 1)
+"""
+    )
+    fake.chmod(0o755)
+    processes = []
+    try:
+        paths = []
+        for hub, mode in [
+            ("environment-A", "--cleanup-stuck-pvcs"),
+            ("environment-B", "--list-stuck-pvcs"),
+        ]:
+            env = {
+                **os.environ,
+                "PATH": str(tmp_path) + os.pathsep + os.defpath,
+                "TEST_HUB": hub,
+                "KUBECONFIG": "dummy-hub",
+                "TEST_EXIT": str(exit_code),
+            }
+            process = subprocess.Popen(
+                ["bash", str(script), "--skip-pvcs", mode],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            processes.append(process)
+            path = Path(process.stdout.readline().strip())
+            assert path.is_file()
+            paths.append(path)
+        assert paths[0] != paths[1]
+        for path, hub in zip(paths, ["environment-A", "environment-B"]):
+            assert path.read_text().strip() == hub
+            assert path.stat().st_mode & 0o777 == 0o400
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+        for process in processes:
+            _, stderr = process.communicate("go\n", timeout=5)
+            assert process.returncode == exit_code, stderr
+        assert all(not path.parent.exists() for path in paths)
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()

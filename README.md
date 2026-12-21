@@ -326,13 +326,18 @@ After DR in the UI, run:
 ./scripts/dr-validation/post-dr-automation.sh
 ```
 
-Defaults enforce an RPO equal to the DRPolicy `schedulingInterval` when lookup
-succeeds (5 minutes for `5m-vm`) and a **20-minute RTO** (warn at 15 minutes). If
-policy lookup fails, `DR_VALIDATION_MAX_RPO_FALLBACK_SECONDS` defaults to 300;
-a PASS against that fallback does not establish compliance with the policy
-interval. Override the limits with
-`DR_VALIDATION_MAX_RPO_SECONDS`, `RAMENDR_SANITY_MAX_RTO_SECONDS=1200`, and
-`RAMENDR_SANITY_RTO_WARN_SECONDS=900`.
+Defaults enforce an RPO equal to the DRPC's referenced DRPolicy
+`schedulingInterval` (5 minutes for `5m-vm`) and a **20-minute RTO** (warn at 15
+minutes). Missing policy references or unreadable intervals return **INCONCLUSIVE
+(exit 2)** rather than PASS. `rpo-threshold.json` records the threshold, provenance,
+and verification state. The 300-second fallback is diagnostic only; use a deliberate
+`DR_VALIDATION_MAX_RPO_SECONDS` override when needed. RTO limits are configurable
+with `RAMENDR_SANITY_MAX_RTO_SECONDS=1200` and `RAMENDR_SANITY_RTO_WARN_SECONDS=900`.
+
+Standalone post-DR automation first verifies source release. If Ramen still needs
+storage cleanup after `POST_DR_RELEASE_TIMEOUT_SECONDS` (default 300), it returns
+exit 2 with the remaining operator obligation, before waiting for VMs or validating
+data. Storage-preserving cleanup alone may not release discovered applications.
 
 See [`dr-validation/DATABASE-SCHEMA.md`](dr-validation/DATABASE-SCHEMA.md) for table details.
 

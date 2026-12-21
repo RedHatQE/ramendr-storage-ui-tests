@@ -1176,11 +1176,14 @@ def _wait_for_relocate_secondary_cleared(
                 .strip()
                 .lower()
             )
-            needs_cleanup = progression in {
+            backend_needs_cleanup = progression in {
                 "waitonusertocleanup",
                 "cleaningup",
                 "waitforusertocleanup",
-            } or _relocate_needs_user_cleanup(drpc_page, status)
+            }
+            needs_cleanup = backend_needs_cleanup or _relocate_needs_user_cleanup(
+                drpc_page, status
+            )
             if (
                 secondary_vms == []
                 and state["cluster"].strip() == "ocp-primary"
@@ -1200,7 +1203,9 @@ def _wait_for_relocate_secondary_cleared(
                 f"dr_status={status!r} progression={progression!r} "
                 f"remaining={max(0, deadline - now):.0f}s"
             )
-            signature = (status, state["cluster"], *_drpc_progress_signature(backend))
+            signature = _drpc_progress_signature(backend)
+            if not backend_needs_cleanup:
+                signature = (status, state["cluster"], *signature)
             if not needs_cleanup:
                 cleanup_waiting_since = None
                 cleanup_signature = None

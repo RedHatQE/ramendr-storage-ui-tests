@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Single automated flow after DR in the UI (for Playwright or CI — no manual steps):
+# Post-DR workflow: returns exit 2 when source release still needs operator action.
 #   1. Workload cleanup on the non-primary (failed-over-from) cluster, preserving
 #      the DR replica volumes
-#   2. Wait for edge VMs Running on new primary
+#   2. Verify source release, then wait for edge VMs Running on new primary
 #   3. Validate DR data (check-after-dr)
 #
 # The cleanup runs with --skip-pvcs: it removes the VMs/VMIs so the PVCs are
@@ -51,7 +51,12 @@ if ! "$REPO_ROOT/scripts/cleanup-gitops-vms-non-primary.sh" "${cleanup_flags[@]}
 fi
 echo ""
 
-log "Step 2/3: Wait for edge VMs on current primary..."
+log "Step 2/3: Verify DR source release before waiting for target VMs..."
+if ! wait_for_dr_cleanup_release; then
+  err "Source release not confirmed. Remaining storage cleanup requires an explicit operator decision; validation has not run."
+  exit 2
+fi
+log "Source release confirmed; waiting for edge VMs on current primary..."
 if ! wait_for_primary_vms_healthy; then
   err "VMs not healthy on primary after cleanup."
   exit 1
@@ -59,9 +64,12 @@ fi
 echo ""
 
 log "Step 3/3: Validate DR data (${DR_VALIDATION_MODE})..."
-if ! "$SCRIPT_DIR/check-after-dr.sh"; then
-  err "Data validation FAILED (continuity/RPO or collect errors)."
-  exit 1
+if "$SCRIPT_DIR/check-after-dr.sh"; then
+  :
+else
+  validation_status=$?
+  err "Data validation did not pass (exit=$validation_status; 2 means INCONCLUSIVE RPO threshold)."
+  exit "$validation_status"
 fi
 
 log "Post-DR automation completed successfully."

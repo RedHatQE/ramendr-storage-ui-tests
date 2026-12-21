@@ -1,6 +1,6 @@
 # QA: RamenDR data validation (Jira-ready)
 
-## What runs automatically (no manual steps)
+## Automatic setup and post-DR handoff
 
 | When | What |
 |------|------|
@@ -35,10 +35,19 @@ This runs **automatically**, in order:
    are removed while the demoted DataVolumes/PVCs stay in place for a fast relocate.
    Set `CLEANUP_STUCK_PVCS=1` to also delete PVCs left stuck by the failover
    (`--cleanup-stuck-pvcs`). A full wipe is a teardown action, not a post-DR one.
-2. **Wait** until edge VMs are **Running** on the new primary.
-3. **Validate** HammerDB PostgreSQL data (default) or timestamp logs (`DR_VALIDATION_MODE=timestamp`) and print **PASS/FAIL**.
+2. **Verify source release** through the DRPC progression, then wait for edge VMs
+   to be **Running** on the new primary. If release remains unconfirmed after
+   `POST_DR_RELEASE_TIMEOUT_SECONDS` (default 300), return **exit 2** before VM
+   waiting or validation. Inspect the DRPC/VRG and remaining source DataVolumes/PVCs,
+   choose the necessary storage cleanup explicitly, then rerun the wrapper.
+   Storage-preserving cleanup does not guarantee release for discovered apps.
+3. **Validate** HammerDB PostgreSQL data (default) or timestamp logs
+   (`DR_VALIDATION_MODE=timestamp`). PASS requires a verified DRPC policy threshold
+   or an explicit `DR_VALIDATION_MAX_RPO_SECONDS` override. Missing/unreadable policy
+   data returns **INCONCLUSIVE (exit 2)**, with `rpo-threshold.json` and summary
+   artifacts. A fallback of 300 seconds is diagnostic only and never authorizes PASS.
 
-You do **not** run `cleanup-gitops-vms-non-primary.sh` or `check-after-dr.sh` separately unless debugging.
+The wrapper propagates validation exit codes; exit `0` means the workflow passed.
 
 ### Playwright / sanity test
 
@@ -75,6 +84,8 @@ bounded interval. Only after another unchanged no-progress window following a
 successful classification (or the targeted deletion) does it consider a full wipe:
 the narrow #2370 signature below, or the generic workload-gone path when explicitly
 enabled with `RAMENDR_SANITY_ALLOW_FULL_WIPE=1`. Backend progress resets this window.
+When the backend explicitly requires cleanup, UI reloads/status changes do not
+restart either recovery window.
 Target kube-object protection blockers exclude both destructive paths. It stops after
 `RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS` (default 900) and fails with the
 progression plus the source-VM list.
@@ -114,6 +125,10 @@ Assert exit code `0` for PASS.
   discovery finds a different target, the script refuses before accessing the spoke,
   including with `--force`. The positional cluster argument remains a fallback.
 
+Each cleanup/classification invocation uses its own private temporary directory
+and a read-only spoke kubeconfig, removed on exit. Concurrent hubs with the same
+spoke name cannot overwrite one another's credentials.
+
 Safe progressions include: `Completed`, `Deployed`, `Cleaning Up`, `WaitForUserToCleanUp`, etc.
 
 **Timestamp logs on the live primary are not affected** when guards pass.
@@ -146,6 +161,8 @@ Selected PV cleanup records the live claim UID before deleting its PVC. A retry
 requires that UID to match the PV's `claimRef.uid`, the claim name to be absent,
 and the PV phase to be `Released`, `Failed`, or empty; `Bound` PVs are excluded.
 Older cleanup labels without a recorded UID do not authorize resumed deletion.
+A matching selected PV still in `Bound` or another unfinished phase returns an
+incomplete result; retry after the controller releases it.
 
 ### Ramen #2370: demoted VRG stuck at DataReady=False (full-wipe fallback)
 
@@ -197,7 +214,12 @@ action (`oc delete pvc <name> -n gitops-vms` in the ODF documentation). Add
   `VolumeGroupReplication` no longer exists and that no pod mounts.
 
 A `Terminating` claim that still belongs to a live VGR is mid-demotion, not stuck,
-and is never selected.
+and is never selected. Targeted cleanup retains the classified UID/resourceVersion
+and uses server-side preconditions on deletion and finalizer removal. Replacement
+claims and changed classifications require reclassification; name reuse does not
+extend the original permission. Pod use and live VGR membership are rechecked
+before mutation. The authenticated API proxy uses a private Unix socket that is
+closed when targeted cleanup ends.
 
 Ramen/CDI finalizers are cleared when needed. The script never touches claims that
 a pod still mounts, or live members of an existing `VolumeGroupReplication`; do not

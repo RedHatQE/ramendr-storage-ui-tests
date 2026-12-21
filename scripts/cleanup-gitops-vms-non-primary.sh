@@ -81,7 +81,12 @@ set -euo pipefail
 
 # Configuration
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORK_DIR="/tmp/edge-gitops-vms-cleanup"
+# Credentials and resource lists must never be shared with another invocation.
+umask 077
+WORK_DIR="$(mktemp -d /tmp/ramendr-cleanup.XXXXXX)"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 VM_NAMESPACE="gitops-vms"
 DRPC_NAMESPACE="openshift-dr-ops"
 DRPC_NAME="gitops-vm-protection"
@@ -336,7 +341,8 @@ get_cluster_kubeconfig() {
   fi
 
   # Write the kubeconfig to file
-  echo "$kubeconfig_data" > "$kubeconfig_path"
+  printf '%s\n' "$kubeconfig_data" > "$kubeconfig_path"
+  chmod 400 "$kubeconfig_path"
 
   # Validate kubeconfig
   if oc --kubeconfig="$kubeconfig_path" get nodes --request-timeout=5s &>/dev/null; then
@@ -611,6 +617,7 @@ for item in data.get("items", []):
 list_stuck_pvcs() {
   local in_use="$1"
   local live_vgrs="$2"
+  local output="${3:-names}"
   local pvcs
   if ! pvcs=$(oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" -o json 2>/dev/null); then
     echo -e "${RED}❌ Could not list PVCs in $VM_NAMESPACE${NC}" >&2
@@ -630,6 +637,13 @@ PROTECTED_FINALIZER_MARKERS = (
 
 in_use = {n for n in sys.argv[1].splitlines() if n.strip()}
 live_vgrs = {n for n in sys.argv[2].splitlines() if n.strip()}
+def emit(md):
+    if sys.argv[3] == "identities":
+        if not md.get("uid") or not md.get("resourceVersion"):
+            sys.exit("Classified claim has no UID/resourceVersion")
+        print(json.dumps({k: md[k] for k in ("name", "uid", "resourceVersion")}))
+    else:
+        print(md["name"])
 data = json.load(sys.stdin)
 for item in data.get("items", []):
     md = item.get("metadata") or {}
@@ -643,7 +657,7 @@ for item in data.get("items", []):
         # demoted by Ramen; deleting it would destroy the replica mid-flight.
         if vgr_owner and vgr_owner in live_vgrs:
             continue
-        print(name)
+        emit(md)
         continue
     if not labels.get("ramendr.openshift.io/consistency-group"):
         continue
@@ -655,8 +669,8 @@ for item in data.get("items", []):
     finals = md.get("finalizers") or []
     if any(any(marker in f for marker in PROTECTED_FINALIZER_MARKERS) for f in finals):
         continue
-    print(name)
-' "$in_use" "$live_vgrs"
+    emit(md)
+' "$in_use" "$live_vgrs" "$output"
 }
 
 # Read-only: print the claims the --cleanup-stuck-pvcs classification would
@@ -817,25 +831,13 @@ cleanup_unmanaged_pvcs() {
   delete_named_pvcs "unmanaged" <<< "$pvcs"
 }
 
-# Delete PVCs left stuck on the failed-over-from cluster (ODF known issue).
-# Args: PVC names (one per line).
+# Delete only the PVC instances classified as stuck (ODF known issue).
+# Args: classification JSON lines with name, UID and resourceVersion.
 cleanup_stuck_leftover_pvcs() {
-  local pvcs="$1"
-  echo ""
-  echo "Step 4b: Deleting PVCs left stuck on the failed-over-from cluster..."
-  echo " (claims in Terminating, or unprotected claims whose VGR is gone)"
-
-  if [[ -z "${pvcs//[$'\n']/}" ]]; then
-    echo " No stuck leftover PVCs found"
-    return 0
-  fi
-  echo " Stuck leftover PVC(s):"
-  while IFS= read -r pvc; do
-    [[ -z "$pvc" ]] && continue
-    echo "  - $pvc"
-  done <<< "$pvcs"
-
-  delete_named_pvcs "stuck leftover" <<< "$pvcs"
+  local selected="$1"
+  [[ -n "$selected" ]] || return 0
+  printf '%s\n' "$selected" | python3 "$REPO_ROOT/scripts/lib/cleanup_claims.py" \
+    --kubeconfig "$KUBECONFIG" --namespace "$VM_NAMESPACE" --work-dir "$WORK_DIR"
 }
 
 # Record selection on the PV before deleting its PVC. Retain volumes outlive
@@ -893,8 +895,10 @@ for item in json.load(sys.stdin)["items"]:
     phase = (item.get("status") or {}).get("phase") or ""
     if (ref.get("namespace") == ns and ref.get("name") not in existing
             and selected and selected_uid and selected_uid == ref.get("uid")
-            and phase in {"", "Released", "Failed"}
             and (not claims or ref.get("name") in claims)):
+        if phase not in {"", "Released", "Failed"}:
+            sys.exit("Selected PV " + item["metadata"]["name"] + " is still " + phase
+                     + "; cleanup deferred until release; retry cleanup")
         print(item["metadata"]["name"])
 ' "$VM_NAMESPACE" "$claims" "$existing"); then
     return 1
@@ -1104,15 +1108,15 @@ main() {
         echo -e "${RED}Error: could not inspect PVC usage/VolumeGroupReplications on $NON_PRIMARY_CLUSTER${NC}"
         exit 1
       fi
-      if ! stuck_pvcs=$(list_stuck_pvcs "$in_use" "$live_vgrs"); then
+      if ! stuck_pvcs=$(list_stuck_pvcs "$in_use" "$live_vgrs" identities); then
         echo -e "${RED}Error: could not list PVCs on $NON_PRIMARY_CLUSTER${NC}"
         exit 1
       fi
-      if ! mark_pvs_for_cleanup "$stuck_pvcs" || ! cleanup_stuck_leftover_pvcs "$stuck_pvcs"; then
+      if ! cleanup_stuck_leftover_pvcs "$stuck_pvcs"; then
         echo -e "${RED}Error: stuck PVC cleanup incomplete on $NON_PRIMARY_CLUSTER${NC}"
         exit 1
       fi
-      if ! cleanup_pvs_for_claims "$stuck_pvcs"; then
+      if ! cleanup_pvs_for_claims ""; then
         echo "Error: selected orphan PV cleanup incomplete" >&2
         exit 1
       fi

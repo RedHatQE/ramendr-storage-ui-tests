@@ -886,3 +886,27 @@ def test_healthy_wait_ui_outage_stops_at_deadline(recovery, monkeypatch):
             page, "test", expected_cluster="ocp-primary", timeout_ms=5000
         )
     assert clock[0] == 5 and calls == []
+
+
+def test_relocate_ui_reloads_do_not_reset_backend_cleanup_windows(
+    relocate_recovery, monkeypatch
+):
+    clock, calls, _, page, _ = relocate_recovery
+
+    def ui(name):
+        if clock[0] in {1, 3}:
+            raise AssertionError("table reloading")
+        return {
+            "status": "Healthy" if clock[0] >= 6 else "Action needed",
+            "cluster": "ocp-primary",
+        }
+
+    page.get_drpc_state = ui
+    wipes = []
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        lambda *a, **kw: wipes.append(clock[0]) or True,
+    )
+    _relocate(page)
+    assert wipes == [4]
