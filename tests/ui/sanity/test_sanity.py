@@ -1089,14 +1089,22 @@ def _list_gitops_vm_names(
 
 def _drpc_ui_indicates_relocate_complete(drpc_page: DRPCPage, drpc_name: str) -> bool:
     """True when the ACM UI shows DRPC on primary in a post-relocate state."""
-    state = drpc_page.get_drpc_state(drpc_name)
+    try:
+        state = drpc_page.get_drpc_state(drpc_name)
+    except Exception as exc:  # noqa: BLE001 - row may reload mid-relocate
+        print(f"  [relocate-done] UI read failed ({exc}); still waiting")
+        return False
     cluster = state["cluster"].strip()
     status_lower = state["status"].strip().lower()
     if cluster != "ocp-primary":
         return False
     if status_lower in {"relocated", "relocate complete", "healthy"}:
         return True
-    backend = _get_drpc_protected_condition()
+    try:
+        backend = _get_drpc_protected_condition()
+    except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:
+        print(f"  [relocate-done] Backend read failed ({exc}); still waiting")
+        return False
     return backend.get("phase") == "Relocated"
 
 
@@ -1865,13 +1873,34 @@ def _wait_for_drpc_healthy_with_recovery(
             no_progress_seconds=_STUCK_PVC_NO_PROGRESS_SECONDS,
         )
 
+    state = {"status": "(unavailable)", "cluster": "(unavailable)"}
+    backend: dict[str, str] = {}
+    last_read_error = None
     while time.monotonic() < deadline:
-        state = drpc_page.get_drpc_state(drpc_name)
+        try:
+            state = drpc_page.get_drpc_state(drpc_name)
+        except Exception as exc:  # noqa: BLE001 - row may reload mid-DR
+            last_read_error = str(exc)
+            print(f"  [healthy-wait] UI read failed ({exc}); retrying")
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0:
+                drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
+            continue
         status = state["status"].strip()
         status_lower = status.lower()
         cluster = state["cluster"].strip()
 
-        backend = _get_drpc_protected_condition()
+        try:
+            backend = _get_drpc_protected_condition(deadline=deadline)
+        except _ReleaseDeadlineExpired:
+            break
+        except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:
+            last_read_error = str(exc)
+            print(f"  [healthy-wait] Backend read failed ({exc}); retrying")
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0:
+                drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
+            continue
         if cluster == expected_cluster and status_lower == "healthy":
             if backend["protected"] == "True":
                 phase = backend.get("phase", "")
@@ -1977,6 +2006,7 @@ def _wait_for_drpc_healthy_with_recovery(
     pytest.fail(
         f"DRPC '{drpc_name}' did not reach a settled state on cluster "
         f"'{expected_cluster}' within {timeout_ms // 1000}s. "
+        f"Last observed UI={state!r}, backend={backend!r}, read_error={last_read_error!r}. "
         "Check DRPC Protected condition and backend VRG/Ceph mirroring status."
     )
 

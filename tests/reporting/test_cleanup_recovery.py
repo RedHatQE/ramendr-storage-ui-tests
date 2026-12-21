@@ -754,3 +754,135 @@ def test_relocate_generic_wipe_stays_opt_in(relocate_recovery, monkeypatch, allo
 def test_destructive_cleanup_requires_source_identity(recovery, kwargs):
     with pytest.raises(ValueError, match="expected_source_cluster"):
         ORIGINAL_HELPERS["_run_cleanup_non_primary_cluster"](**kwargs)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        s._RetryableBackendReadError("503"),
+        subprocess.TimeoutExpired("oc", 20),
+        OSError("exec hiccup"),
+    ],
+)
+def test_healthy_wait_retries_backend_reads_with_remaining_budget(
+    recovery, monkeypatch, failure
+):
+    clock, calls, _, page, _ = recovery
+    reads = []
+    page.get_drpc_state = lambda name: {"status": "Healthy", "cluster": "ocp-secondary"}
+
+    def read(**kw):
+        assert kw["deadline"] == 45
+        reads.append(clock[0])
+        if len(reads) == 1:
+            raise failure
+        return {"phase": "FailedOver", "protected": "True"}
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    s._wait_for_drpc_healthy_with_recovery(
+        page, "test", expected_cluster="ocp-secondary", timeout_ms=45000
+    )
+    assert reads == [0, 30] and calls == []
+
+
+def test_healthy_wait_outage_preserves_diagnostics_and_deadline(recovery, monkeypatch):
+    clock, calls, _, page, _ = recovery
+    reads = []
+    page.get_drpc_state = lambda name: {
+        "status": "Recovering",
+        "cluster": "ocp-secondary",
+    }
+
+    def read(**kw):
+        assert clock[0] < kw["deadline"]
+        reads.append(clock[0])
+        if len(reads) > 1:
+            raise s._RetryableBackendReadError("503")
+        return {"progression": "Replicating", "protected": "False"}
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    with pytest.raises(
+        pytest.fail.Exception, match="UI=.*Recovering.*backend=.*Replicating.*503"
+    ):
+        s._wait_for_drpc_healthy_with_recovery(
+            page, "test", expected_cluster="ocp-secondary", timeout_ms=45000
+        )
+    assert reads == [0, 30] and clock[0] == 45 and calls == []
+
+
+def test_healthy_wait_retries_ui_reload(recovery, monkeypatch):
+    clock, calls, _, page, _ = recovery
+
+    def ui(name):
+        if clock[0] == 0:
+            raise AssertionError("row reloading")
+        return {"status": "Healthy", "cluster": "ocp-primary"}
+
+    page.get_drpc_state = ui
+    monkeypatch.setattr(
+        s,
+        "_get_drpc_protected_condition",
+        lambda **kw: {"phase": "Relocated", "protected": "True"},
+    )
+    s._wait_for_drpc_healthy_with_recovery(
+        page, "test", expected_cluster="ocp-primary", timeout_ms=45000
+    )
+    assert clock[0] == 30 and calls == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        s._RetryableBackendReadError("503"),
+        subprocess.TimeoutExpired("oc", 20),
+        OSError("exec hiccup"),
+    ],
+)
+def test_relocate_done_fails_closed_then_succeeds(recovery, monkeypatch, failure):
+    page = recovery[3]
+    page.get_drpc_state = lambda name: {
+        "status": "Progressing",
+        "cluster": "ocp-primary",
+    }
+    reads = []
+
+    def read(**kw):
+        reads.append(1)
+        if len(reads) == 1:
+            raise failure
+        return {"phase": "Relocated"}
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    assert s._is_relocate_truly_done(page, "test") is False
+    assert s._is_relocate_truly_done(page, "test") is True
+
+
+def test_relocate_done_fails_closed_during_ui_reload(recovery):
+    page = recovery[3]
+
+    def unavailable(name):
+        raise AssertionError("row reloading")
+
+    page.get_drpc_state = unavailable
+    assert s._is_relocate_truly_done(page, "test") is False
+
+
+def test_healthy_wait_ui_outage_stops_at_deadline(recovery, monkeypatch):
+    clock, calls, _, page, _ = recovery
+
+    def unavailable(name):
+        raise AssertionError("row reloading")
+
+    page.get_drpc_state = unavailable
+    monkeypatch.setattr(
+        s,
+        "_get_drpc_protected_condition",
+        lambda **kw: pytest.fail("must not use unreadable UI"),
+    )
+    with pytest.raises(
+        pytest.fail.Exception, match="Last observed UI=.*unavailable.*row reloading"
+    ):
+        s._wait_for_drpc_healthy_with_recovery(
+            page, "test", expected_cluster="ocp-primary", timeout_ms=5000
+        )
+    assert clock[0] == 5 and calls == []

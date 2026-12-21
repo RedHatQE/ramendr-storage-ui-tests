@@ -142,6 +142,11 @@ It also clears unmanaged leftovers — `additionalPvcDisks` PVCs that no
 DataVolume/VirtualMachine owns, no pod mounts and no VGR/Ramen/CDI finalizer
 protects — which can otherwise hold `WaitOnUserToCleanUp`.
 
+Selected PV cleanup records the live claim UID before deleting its PVC. A retry
+requires that UID to match the PV's `claimRef.uid`, the claim name to be absent,
+and the PV phase to be `Released`, `Failed`, or empty; `Bound` PVs are excluded.
+Older cleanup labels without a recorded UID do not authorize resumed deletion.
+
 ### Ramen #2370: demoted VRG stuck at DataReady=False (full-wipe fallback)
 
 After the workload (VMs/VMIs and virt-launcher pods) is gone, the failed-over-from

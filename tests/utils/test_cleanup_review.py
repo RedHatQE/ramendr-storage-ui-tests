@@ -60,7 +60,10 @@ if a[:2] == ['delete','pvc']:
 if a[:2] == ['label','pv']:
     for x in s['pvs']:
         if x['metadata']['name']==a[2]:
-            x['metadata'].setdefault('labels',{})['ramendr.openshift.io/cleanup-selected']='true'
+            labels=x['metadata'].setdefault('labels',{})
+            for arg in a[3:]:
+                if '=' in arg and not arg.startswith('--'):
+                    key,value=arg.split('=',1); labels[key]=value
     done()
 if a[:2] == ['delete','pv']:
     if not s.get('keep_pv'): s['pvs']=[x for x in s['pvs'] if x['metadata']['name']!=a[2]]
@@ -140,18 +143,23 @@ def test_pvc_read_failure_never_counts_as_verified_deletion(shell, failures, val
         )
 
 
-def _pv(name, claim, marked=False):
+def _pv(name, claim, marked=False, *, uid=None, phase="Released"):
+    uid = uid or f"{claim}-uid"
     return {
         "metadata": {
             "name": name,
-            "labels": {"ramendr.openshift.io/cleanup-selected": "true"}
+            "labels": {
+                "ramendr.openshift.io/cleanup-selected": "true",
+                "ramendr.openshift.io/cleanup-claim-uid": uid,
+            }
             if marked
             else {},
         },
         "spec": {
             "persistentVolumeReclaimPolicy": "Retain",
-            "claimRef": {"namespace": "gitops-vms", "name": claim},
+            "claimRef": {"namespace": "gitops-vms", "name": claim, "uid": uid},
         },
+        "status": {"phase": phase},
     }
 
 
@@ -159,7 +167,10 @@ def test_retain_pv_cleanup_failure_is_retryable_after_pvc_disappears(shell):
     state, run, _ = shell
     s = json.loads(state.read_text())
     s.update(
-        pvcs=[{"metadata": {"name": "claim"}}, {"metadata": {"name": "live"}}],
+        pvcs=[
+            {"metadata": {"name": "claim", "uid": "claim-uid"}},
+            {"metadata": {"name": "live", "uid": "live-uid"}},
+        ],
         pvs=[
             _pv("selected", "claim"),
             _pv("replica", "other"),
@@ -304,4 +315,81 @@ def test_discovery_must_match_expected_cluster_before_spoke_access(
         and c[1]
         in {"managedclusters", "placementdecision", "drplacementcontrol", "drpolicy"}
         for c in calls
+    )
+
+
+@pytest.mark.parametrize("claims", ["", "claim"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "matching",
+        "rebound",
+        "legacy",
+        "no-ref-uid",
+        "bound",
+        "pending",
+        "failed",
+        "empty-phase",
+        "live",
+    ],
+)
+def test_selected_pv_requires_matching_uid_and_released_phase(shell, claims, case):
+    state, run, _ = shell
+    pv = _pv("selected", "claim", True)
+    data = json.loads(state.read_text())
+    if case == "rebound":
+        pv["spec"]["claimRef"]["uid"] = "replacement-claim-uid"
+    elif case == "legacy":
+        pv["metadata"]["labels"].pop("ramendr.openshift.io/cleanup-claim-uid")
+    elif case == "no-ref-uid":
+        pv["spec"]["claimRef"].pop("uid")
+    elif case in {"bound", "pending", "failed", "empty-phase"}:
+        pv["status"]["phase"] = {
+            "bound": "Bound",
+            "pending": "Pending",
+            "failed": "Failed",
+            "empty-phase": "",
+        }[case]
+    elif case == "live":
+        data["pvcs"] = [{"metadata": {"name": "claim", "uid": "new-claim-uid"}}]
+    data["pvs"] = [pv]
+    state.write_text(json.dumps(data))
+    result = run(f'cleanup_pvs_for_claims "{claims}"')
+    assert result.returncode == 0, result.stderr
+    data = json.loads(state.read_text())
+    deleted = case in {"matching", "failed", "empty-phase"}
+    assert (data["pvs"] == []) is deleted
+    assert any(c[:2] == ["delete", "pv"] for c in data["calls"]) is deleted
+
+
+def test_mark_uses_live_claim_uid_and_skips_older_pvs_with_reused_name(shell):
+    state, run, _ = shell
+    data = json.loads(state.read_text())
+    data["pvcs"] = [{"metadata": {"name": "claim", "uid": "new-uid"}}]
+    data["pvs"] = [
+        _pv("old", "claim", uid="old-uid"),
+        _pv("current", "claim", uid="new-uid", phase="Bound"),
+    ]
+    state.write_text(json.dumps(data))
+    result = run("mark_pvs_for_cleanup claim")
+    assert result.returncode == 0, result.stderr
+    pvs = json.loads(state.read_text())["pvs"]
+    assert pvs[0]["metadata"]["labels"] == {}
+    assert (
+        pvs[1]["metadata"]["labels"]["ramendr.openshift.io/cleanup-claim-uid"]
+        == "new-uid"
+    )
+
+
+def test_mark_fails_without_verified_live_claim_uid(shell):
+    state, run, _ = shell
+    data = json.loads(state.read_text())
+    data["pvcs"] = [{"metadata": {"name": "claim"}}]
+    data["pvs"] = [_pv("old", "claim")]
+    state.write_text(json.dumps(data))
+    result = run("mark_pvs_for_cleanup claim")
+    assert result.returncode != 0
+    assert not any(
+        c[0] in {"label", "delete", "patch"}
+        for c in json.loads(state.read_text())["calls"]
     )

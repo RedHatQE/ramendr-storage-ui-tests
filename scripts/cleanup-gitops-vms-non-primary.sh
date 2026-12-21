@@ -841,27 +841,39 @@ cleanup_stuck_leftover_pvcs() {
 # Record selection on the PV before deleting its PVC. Retain volumes outlive
 # claims, so a later invocation must be able to resume without that PVC.
 mark_pvs_for_cleanup() {
-  local claims="$1" pvs pv
+  local claims="$1" pvcs pvs pv claim_uid
   [[ -n "$claims" ]] || return 0
+  # Bind names to the live PVC UIDs, not to an older Retain PV with the same name.
+  if ! pvcs=$(oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" -o json); then
+    return 1
+  fi
   if ! pvs=$(oc --kubeconfig="$KUBECONFIG" get pv -o json | python3 -c '
 import json, sys
 ns, claims = sys.argv[1], set(sys.argv[2].splitlines())
+live = {i["metadata"]["name"]: i["metadata"].get("uid")
+        for i in json.loads(sys.argv[3])["items"]}
+if any(not live.get(name) for name in claims):
+    sys.exit("Could not verify selected PVC UIDs; refusing to mark PVs")
 for item in json.load(sys.stdin)["items"]:
     ref = item.get("spec", {}).get("claimRef") or {}
-    if ref.get("namespace") == ns and ref.get("name") in claims:
-        print(item["metadata"]["name"])
-' "$VM_NAMESPACE" "$claims"); then
+    uid = live.get(ref.get("name"))
+    if (ref.get("namespace") == ns and ref.get("name") in claims
+            and uid and ref.get("uid") == uid):
+        print(item["metadata"]["name"] + "\t" + uid)
+' "$VM_NAMESPACE" "$claims" "$pvcs"); then
     return 1
   fi
-  while IFS= read -r pv; do
+  while IFS=$'\t' read -r pv claim_uid; do
     [[ -n "$pv" ]] || continue
     oc --kubeconfig="$KUBECONFIG" label pv "$pv" \
-      ramendr.openshift.io/cleanup-selected=true --overwrite >/dev/null || return 1
+      ramendr.openshift.io/cleanup-selected=true \
+      "ramendr.openshift.io/cleanup-claim-uid=$claim_uid" --overwrite >/dev/null || return 1
   done <<< "$pvs"
 }
 
-# Only selected, now-orphaned PVs qualify. The persistent label permits retry
-# after a PVC disappeared; unrelated replica PVs are never selected by namespace.
+# Only selected, now-orphaned PVs with the same claim UID qualify. Legacy markers
+# without a UID cannot resume deletion. Bound PVs never qualify, even after their
+# claim disappears; wait for release before retrying cleanup.
 cleanup_pvs_for_claims() {
   local claims="$1" existing pvs pv remaining try
   existing=""
@@ -875,9 +887,14 @@ import json, sys
 ns, claims, existing = sys.argv[1], set(sys.argv[2].splitlines()), set(sys.argv[3].splitlines())
 for item in json.load(sys.stdin)["items"]:
     ref = item.get("spec", {}).get("claimRef") or {}
-    selected = (item["metadata"].get("labels") or {}).get("ramendr.openshift.io/cleanup-selected") == "true"
+    labels = item["metadata"].get("labels") or {}
+    selected = labels.get("ramendr.openshift.io/cleanup-selected") == "true"
+    selected_uid = labels.get("ramendr.openshift.io/cleanup-claim-uid")
+    phase = (item.get("status") or {}).get("phase") or ""
     if (ref.get("namespace") == ns and ref.get("name") not in existing
-            and (ref.get("name") in claims or selected)):
+            and selected and selected_uid and selected_uid == ref.get("uid")
+            and phase in {"", "Released", "Failed"}
+            and (not claims or ref.get("name") in claims)):
         print(item["metadata"]["name"])
 ' "$VM_NAMESPACE" "$claims" "$existing"); then
     return 1
