@@ -56,9 +56,9 @@ DRPC is Healthy, then runs DR validation automatically after each DR phase (heal
 the new primary).
 
 **Storage recovery can delete demoted replicas by default:** classified stuck-PVC
-deletion and the narrow #2370 full-wipe workaround are enabled. Generic full wipes
+deletion and narrow #2370 VRG-scoped recovery are enabled. Generic scoped recovery
 require `RAMENDR_SANITY_ALLOW_FULL_WIPE=1`. For relocate-back promotion checks, set
-`RAMENDR_SANITY_PRESERVE_REPLICAS=1` to disable all automatic full wipes and classified
+`RAMENDR_SANITY_PRESERVE_REPLICAS=1` to disable all automatic replica recovery and classified
 stuck-PVC deletion; a blocked run may then time out.
 
 Validation runs:
@@ -81,7 +81,7 @@ checks the script's stuck-PVC classification and, when it returns claims,
 runs the cleanup a second time with `--skip-pvcs --cleanup-stuck-pvcs`. Classification
 requires no VMs or virt-launcher pods; unavailable or empty results are retried at a
 bounded interval. Only after another unchanged no-progress window following a
-successful classification (or the targeted deletion) does it consider a full wipe:
+successful classification (or the targeted deletion) does it consider VRG-scoped storage recovery:
 the narrow #2370 signature below, or the generic workload-gone path when explicitly
 enabled with `RAMENDR_SANITY_ALLOW_FULL_WIPE=1`. Backend progress resets this window.
 When the backend explicitly requires cleanup, UI reloads/status changes do not
@@ -163,6 +163,11 @@ and the PV phase to be `Released`, `Failed`, or empty; `Bound` PVs are excluded.
 Older cleanup labels without a recorded UID do not authorize resumed deletion.
 A matching selected PV still in `Bound` or another unfinished phase returns an
 incomplete result; retry after the controller releases it.
+A resume with no namespace or no listed workload/PVCs still requires the current
+operator's confirmation (or `--yes` / `AUTO_CONFIRM=yes`) before deleting marked
+PVs. Retained markers identify candidates; they do not carry forward consent.
+PV deletion and finalizer removal recheck the original binding/phase and use
+server-side PV UID/resourceVersion preconditions.
 
 ### Ramen #2370: demoted VRG stuck at DataReady=False (full-wipe fallback)
 
@@ -181,26 +186,42 @@ classification returns immediately. The failover terminal UI wait
 only retries storage-preserving cleanup. The health recovery wait also supports
 the VRG workaround when cleanup remains blocked.
 
-The workaround runs a **full wipe** on the failed-over-from spoke
-(`cleanup-gitops-vms-non-primary.sh --force --yes`, deleting DataVolumes, all PVCs,
-and orphan PVs). This can unblock demotion and peer readiness, but deletes the
-replicas that a later relocate-back would otherwise promote.
+The workaround invokes `--skip-pvcs --cleanup-vrg <drpc-name>` with the expected
+source cluster, bypassing the namespace-wide teardown path. A claim must match a
+non-empty positive VRG PVC selector in an explicitly protected namespace, or a
+recorded protected-claim UID. Empty/negative-only selectors and old claim names
+without UIDs do not establish ownership. Unknown ownership is refused, so some
+stalled runs require an operator decision instead of automatic deletion.
+
+The recipient rechecks VRG identity/spec/demoted state and source workload absence,
+and checks **all pods**, including non-virt pods, before touching selected claims.
+Only DataVolumes named by those PVCs' owner UIDs can qualify; a DV shared with
+unrelated claims is refused. DVs are deleted with orphan propagation so their PVCs
+still require their own conditional deletion. DV finalizers are left to controllers
+so the orphan handoff completes; a blocked handoff returns incomplete cleanup. Independent namespace storage is not
+selected. This still destroys the stalled workload's source replicas, preventing
+a later relocate from promoting that data.
+
+All scoped DV/PVC/PV deletions and PVC/PV finalizer removals use server-side
+UID/resourceVersion preconditions. Selected PV retries additionally match the
+original claim binding and a durable VRG UID marker. A new VRG with the same name
+cannot inherit the old VRG's scoped PV recovery.
 
 Controls:
 
-- `RAMENDR_SANITY_PRESERVE_REPLICAS=1` disables **all** automatic full wipes and
+- `RAMENDR_SANITY_PRESERVE_REPLICAS=1` disables **all** automatic replica recovery and
   classified stuck-PVC deletion. Normal `--skip-pvcs` cleanup continues to remove
   unprotected unmanaged leftovers.
 - `RAMENDR_SANITY_FULL_WIPE_ON_STUCK_VRG=0` disables the narrow VRG workaround
   (enabled by default).
-- `RAMENDR_SANITY_ALLOW_FULL_WIPE=1` opts into the generic workload-gone full wipe
-  without requiring the VRG signature (disabled by default). CI that needs this
-  destructive recovery must set it deliberately.
+- `RAMENDR_SANITY_ALLOW_FULL_WIPE=1` opts into generic workload-gone recovery
+  without requiring the #2370 signature (disabled by default). It still requires
+  VRG ownership proof and never authorizes namespace-wide deletion.
 - `RAMENDR_SANITY_STUCK_PVC_FALLBACK=0` disables classified stuck-PVC deletion.
 
 The preservation switch overrides all other controls. Disabling only the VRG
 workaround still permits classified stuck-PVC deletion and any explicitly enabled
-generic full wipe.
+generic scoped recovery.
 
 ### PVCs left on the failed-over-from cluster (ODF known issue)
 

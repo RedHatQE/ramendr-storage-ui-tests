@@ -421,7 +421,7 @@ def test_real_full_wipe_runs_only_after_classification_and_another_window(
     assert [t for t, kw in calls if kw.get("cleanup_stuck_pvcs")] == (
         [2] if targeted else []
     )
-    assert [t for t, kw in calls if not kw["skip_pvcs"]] == [4]
+    assert [t for t, kw in calls if kw.get("recovery_vrg")] == [4]
 
 
 def test_generic_wipe_requires_explicit_opt_in(recovery, monkeypatch):
@@ -614,7 +614,7 @@ def test_relocate_stages_targeted_cleanup_then_narrow_vrg_wipe(
     assert [t for t, kw in calls if kw.get("cleanup_stuck_pvcs")] == (
         [2] if targeted else []
     )
-    assert [t for t, kw in calls if not kw["skip_pvcs"]] == [4]
+    assert [t for t, kw in calls if kw.get("recovery_vrg")] == [4]
     assert all(kw["expected_source_cluster"] == "ocp-secondary" for _, kw in calls)
     assert checked == [(s.SECONDARY_KUBECONFIG, "test")]
 
@@ -696,11 +696,14 @@ def test_second_window_starts_after_classification_completes(
         s,
         "_try_full_wipe_for_stuck_vrg",
         lambda *a, **kw: (
-            s._run_cleanup_non_primary_cluster(skip_pvcs=False, **kw) or True
+            s._run_cleanup_non_primary_cluster(
+                skip_pvcs=True, recovery_vrg="test", **kw
+            )
+            or True
         ),
     )
     (_release if wait == "release" else _relocate)(page)
-    wipes = [t for t, kw in calls if not kw["skip_pvcs"]]
+    wipes = [t for t, kw in calls if kw.get("recovery_vrg")]
     assert wipes == [classified[0] + 2]
 
 
@@ -730,7 +733,12 @@ def test_real_recovery_invocations_bind_expected_source(
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(s.subprocess, "run", run)
-    ORIGINAL_HELPERS[helper](*args, expected_source_cluster="ocp-primary")
+    extra = (
+        {"skip_pvcs": True, "recovery_vrg": "test"}
+        if helper == "_run_cleanup_non_primary_cluster"
+        else {}
+    )
+    ORIGINAL_HELPERS[helper](*args, expected_source_cluster="ocp-primary", **extra)
     cmd = (
         cmds[0] if helper == "_list_stuck_pvcs_on_non_primary" else cmds[0][-1].split()
     )
@@ -745,7 +753,7 @@ def test_relocate_generic_wipe_stays_opt_in(relocate_recovery, monkeypatch, allo
     for helper in ("_full_wipe_if_workload_gone", "_try_full_wipe_for_stuck_vrg"):
         monkeypatch.setattr(s, helper, ORIGINAL_HELPERS[helper])
     _relocate(page)
-    assert [t for t, kw in calls if not kw["skip_pvcs"]] == ([4] if allow else [])
+    assert [t for t, kw in calls if kw.get("recovery_vrg")] == ([4] if allow else [])
 
 
 @pytest.mark.parametrize(
@@ -910,3 +918,31 @@ def test_relocate_ui_reloads_do_not_reset_backend_cleanup_windows(
     )
     _relocate(page)
     assert wipes == [4]
+
+
+def test_sanity_never_dispatches_namespace_wide_storage_teardown(recovery):
+    with pytest.raises(ValueError, match="namespace-wide wipe"):
+        ORIGINAL_HELPERS["_run_cleanup_non_primary_cluster"](
+            skip_pvcs=False, expected_source_cluster="ocp-primary"
+        )
+
+
+@pytest.mark.parametrize(
+    "helper,args",
+    [
+        ("_full_wipe_if_workload_gone", ("fake",)),
+        ("_try_full_wipe_for_stuck_vrg", ("fake", "drpc-under-test")),
+    ],
+)
+def test_automatic_recovery_dispatches_only_vrg_scoped_storage(
+    helper, args, recovery, monkeypatch
+):
+    _, calls, _, _, _ = recovery
+    monkeypatch.setattr(s, "_ALLOW_FULL_WIPE", True)
+    monkeypatch.setattr(s, "_non_primary_vrg_demotion_stuck", lambda *a, **kw: True)
+    ORIGINAL_HELPERS[helper](*args, expected_source_cluster="ocp-primary")
+    assert len(calls) == 1
+    assert calls[0][1]["skip_pvcs"] is True
+    assert calls[0][1]["recovery_vrg"] == (
+        "drpc-under-test" if len(args) > 1 else "gitops-vm-protection"
+    )

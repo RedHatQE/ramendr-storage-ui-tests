@@ -31,6 +31,10 @@ set -euo pipefail
 #   were bound to). This covers the ODF known issue "some PVCs remain on the
 #   primary cluster after failover".
 #
+#   --cleanup-vrg <name> (combine with --skip-pvcs and --expected-cluster):
+#   recover only storage proven to belong to this demoted VRG. Namespace-wide
+#   teardown is bypassed; ambiguous membership and pod-mounted claims are refused.
+#
 #   --list-stuck-pvcs (read-only): print the claims the stuck classification
 #   would delete, then exit. Used by the sanity test before it escalates to
 #   --cleanup-stuck-pvcs, so the test never duplicates this classification.
@@ -105,6 +109,7 @@ CLEANUP_STUCK_PVCS=0
 LIST_STUCK_PVCS=0
 CLUSTER_OVERRIDE=""
 EXPECTED_CLUSTER=""
+RECOVERY_VRG=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --yes | -y) AUTO_CONFIRM=yes; shift ;;
@@ -117,6 +122,12 @@ while [[ $# -gt 0 ]]; do
       EXPECTED_CLUSTER="$2"
       shift 2
       ;;
+    --cleanup-vrg)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "Error: --cleanup-vrg requires a VRG name" >&2
+        exit 1
+      fi
+      RECOVERY_VRG="$2"; shift 2 ;;
     --skip-pvcs) SKIP_PVCS=1; shift ;;
     --cleanup-stuck-pvcs) CLEANUP_STUCK_PVCS=1; shift ;;
     --list-stuck-pvcs) LIST_STUCK_PVCS=1; shift ;;
@@ -139,6 +150,11 @@ done
 
 if [[ "$CLEANUP_STUCK_PVCS" -eq 1 && "$SKIP_PVCS" -ne 1 ]]; then
   echo "Error: --cleanup-stuck-pvcs requires --skip-pvcs" >&2
+  exit 1
+fi
+
+if [[ -n "$RECOVERY_VRG" && ( "$SKIP_PVCS" -ne 1 || "$LIST_STUCK_PVCS" -ne 0 || -z "$EXPECTED_CLUSTER" ) ]]; then
+  echo "Error: --cleanup-vrg requires --skip-pvcs and --expected-cluster, and cannot classify only" >&2
   exit 1
 fi
 
@@ -877,7 +893,7 @@ for item in json.load(sys.stdin)["items"]:
 # without a UID cannot resume deletion. Bound PVs never qualify, even after their
 # claim disappears; wait for release before retrying cleanup.
 cleanup_pvs_for_claims() {
-  local claims="$1" existing pvs pv remaining try
+  local claims="$1" existing pvs
   existing=""
   # A successful namespace GET may already have confirmed its absence.
   if [[ "${2:-0}" != "1" ]] && ! existing=$(oc --kubeconfig="$KUBECONFIG" get pvc -n "$VM_NAMESPACE" -o json \
@@ -899,31 +915,36 @@ for item in json.load(sys.stdin)["items"]:
         if phase not in {"", "Released", "Failed"}:
             sys.exit("Selected PV " + item["metadata"]["name"] + " is still " + phase
                      + "; cleanup deferred until release; retry cleanup")
-        print(item["metadata"]["name"])
+        md = item["metadata"]
+        if not md.get("uid") or not md.get("resourceVersion"):
+            sys.exit("Selected PV lacks UID/resourceVersion; refusing cleanup")
+        print(json.dumps({"name": md["name"], "uid": md["uid"],
+                          "resourceVersion": md["resourceVersion"], "claimRef": ref}))
 ' "$VM_NAMESPACE" "$claims" "$existing"); then
     return 1
   fi
   [[ -n "$pvs" ]] || return 0
-  while IFS= read -r pv; do
-    [[ -n "$pv" ]] || continue
-    echo " Deleting selected orphan PV: $pv"
-    oc --kubeconfig="$KUBECONFIG" delete pv "$pv" --ignore-not-found --wait=false >/dev/null || return 1
-    oc --kubeconfig="$KUBECONFIG" patch pv "$pv" --type=merge \
-      -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
-  done <<< "$pvs"
-  for try in 1 2 3 4 5 6; do
-    if ! remaining=$(oc --kubeconfig="$KUBECONFIG" get pv -o json | python3 -c '
-import json, sys
-want = set(sys.argv[1].splitlines())
-print(sum(i["metadata"]["name"] in want for i in json.load(sys.stdin)["items"]))
-' "$pvs"); then
-      return 1
-    fi
-    [[ "$remaining" -eq 0 ]] && return 0
-    [[ "$try" -lt 6 ]] && sleep 5
-  done
-  echo "Error: $remaining selected orphan PV(s) remain; retry cleanup to resume" >&2
-  return 1
+  cleanup_selected_pv_instances "$pvs"
+}
+
+# The listing authorizes only these PV instances/bindings. All mutations carry
+# server-side UID/resourceVersion preconditions, including finalizer removal.
+cleanup_selected_pv_instances() {
+  printf '%s\n' "$1" | python3 "$REPO_ROOT/scripts/lib/cleanup_claims.py" \
+    --selected-pvs --kubeconfig "$KUBECONFIG" --namespace "$VM_NAMESPACE" --work-dir "$WORK_DIR"
+}
+
+confirm_cleanup() {
+  local confirm=""
+  echo "${1:-Cleanup resources} on $NON_PRIMARY_CLUSTER ($VM_NAMESPACE)."
+  if [[ "$AUTO_CONFIRM" == "yes" ]]; then
+    echo "AUTO_CONFIRM=yes — proceeding with deletion (non-interactive)."
+    return 0
+  fi
+  if ! read -r -p "Proceed with deletion? (yes/no): " confirm; then
+    return 1
+  fi
+  [[ "$confirm" == "yes" ]]
 }
 
 # Remove cluster-scoped PVs that were bound to gitops-vms (common with Retain reclaim policy).
@@ -1013,7 +1034,14 @@ main() {
     exit 1
   fi
   if [[ -z "$namespace" ]]; then
+    if [[ -n "${RECOVERY_VRG:-}" ]]; then
+      echo "Cannot prove VRG-scoped storage ownership without the workload namespace" >&2
+      exit 1
+    fi
     if [[ "$LIST_STUCK_PVCS" -eq 0 && "$SKIP_PVCS" -eq 1 ]]; then
+      if ! confirm_cleanup "Resume selected orphan PV cleanup"; then
+        echo "Deletion cancelled"; exit 0
+      fi
       cleanup_pvs_for_claims "" 1 || exit 1
     fi
     echo -e "${YELLOW} ⚠️ Namespace $VM_NAMESPACE does not exist on cluster $NON_PRIMARY_CLUSTER${NC}"
@@ -1030,10 +1058,23 @@ main() {
     exit 0
   fi
 
+  if [[ -n "${RECOVERY_VRG:-}" ]]; then
+    if ! confirm_cleanup "Recover storage proven to belong to VRG $RECOVERY_VRG"; then
+      echo "Deletion cancelled"; exit 0
+    fi
+    python3 "$REPO_ROOT/scripts/lib/cleanup_claims.py" --recover-vrg "$RECOVERY_VRG" \
+      --vrg-namespace "$DRPC_NAMESPACE" --kubeconfig "$KUBECONFIG" \
+      --namespace "$VM_NAMESPACE" --work-dir "$WORK_DIR" || exit 1
+    return 0
+  fi
+
   # List resources directly from the target cluster (including orphaned PVCs)
   if ! list_cluster_resources; then
     # A retry can have only marked Retain PVs left, with no PVC/workload to list.
     if [[ "$SKIP_PVCS" -eq 1 ]]; then
+      if ! confirm_cleanup "Resume selected orphan PV cleanup"; then
+        echo "Deletion cancelled"; exit 0
+      fi
       cleanup_pvs_for_claims "" || exit 1
     fi
     exit 0
@@ -1053,14 +1094,7 @@ main() {
     echo " Mode: full wipe — workload + DataVolumes + all PVCs + orphan PVs"
   fi
   echo ""
-  if [[ "$AUTO_CONFIRM" == "yes" ]]; then
-    echo "AUTO_CONFIRM=yes — proceeding with deletion (non-interactive)."
-    confirm="yes"
-  else
-    read -r -p "Do you want to proceed with deletion? (yes/no): " confirm
-  fi
-
-  if [[ "$confirm" != "yes" ]]; then
+  if ! confirm_cleanup "Delete the resources listed above"; then
     echo "Deletion cancelled"
     exit 0
   fi

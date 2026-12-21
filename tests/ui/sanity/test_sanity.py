@@ -4,8 +4,9 @@ Run after scripts/redeploy.sh completes (HammerDB TPC-C schema should be present
 this module starts OLTP writers after DRPC is Healthy and stops them on teardown).
 
 Storage recovery can delete replicas: classified stuck-PVC deletion and the narrow
-Ramen #2370 full-wipe workaround are enabled by default. Generic workload-gone
-full wipes require RAMENDR_SANITY_ALLOW_FULL_WIPE=1. Set
+Ramen #2370 VRG-scoped recovery are enabled by default. Generic workload-gone
+recovery requires RAMENDR_SANITY_ALLOW_FULL_WIPE=1 and the same ownership proof.
+Neither path authorizes a namespace-wide wipe. Set
 RAMENDR_SANITY_PRESERVE_REPLICAS=1 to disable all automatic replica deletion.
 
 Usage:
@@ -24,7 +25,7 @@ the DRPC progression and runs the non-primary cleanup once as soon as Ramen repo
 WaitOnUserToCleanUp (the source workload must be released before the target VMs can
 start). If Ramen is still there RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS (default
 300) later without progress, the test rechecks stuck PVCs at a bounded interval
-and makes at most one targeted attempt with --cleanup-stuck-pvcs. A full wipe
+and makes at most one targeted attempt with --cleanup-stuck-pvcs. VRG-scoped storage recovery
 is considered only after another unchanged window, for the narrow #2370 signature
 or with RAMENDR_SANITY_ALLOW_FULL_WIPE=1. It gives up after
 RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS (default 900) with the progression and
@@ -36,7 +37,7 @@ when the non-primary spoke has no VMs/virt-launcher pods, the DRPC has shown no
 progress for RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS (default 300), and the
 cleanup script classifies at least one PVC as stuck. Disable with
 RAMENDR_SANITY_STUCK_PVC_FALLBACK=0. Set RAMENDR_SANITY_PRESERVE_REPLICAS=1 to
-disable every automatic full wipe and classified stuck-PVC deletion.
+disable every automatic replica recovery and classified stuck-PVC deletion.
 Default RTO hard limit is 1200s (20 min); override with RAMENDR_SANITY_MAX_RTO_SECONDS.
 Warn when RTO exceeds 900s (RAMENDR_SANITY_RTO_WARN_SECONDS); fail only above the 20 min limit.
 DR validation subprocess timeout defaults to 900s (RAMENDR_SANITY_DR_VALIDATION_TIMEOUT_SECONDS).
@@ -792,6 +793,7 @@ def _run_cleanup_non_primary_cluster(
     *,
     skip_pvcs: bool = False,
     cleanup_stuck_pvcs: bool = False,
+    recovery_vrg: str | None = None,
     expected_source_cluster: str | None = None,
     deadline: float | None = None,
 ):
@@ -820,8 +822,15 @@ def _run_cleanup_non_primary_cluster(
     if _PRESERVE_REPLICAS:
         skip_pvcs = True
         cleanup_stuck_pvcs = False
-    if (not skip_pvcs or cleanup_stuck_pvcs) and not expected_source_cluster:
+        recovery_vrg = None
+    if (
+        not skip_pvcs or cleanup_stuck_pvcs or recovery_vrg
+    ) and not expected_source_cluster:
         raise ValueError("Destructive cleanup requires expected_source_cluster")
+    if not skip_pvcs:
+        raise ValueError(
+            "Sanity cannot authorize a namespace-wide wipe; use VRG-scoped recovery"
+        )
     cleanup_timeout = _bounded_timeout(_CLEANUP_TIMEOUT_SECONDS, deadline)
     repo_root = _repo_root()
     script_path = repo_root / "scripts" / "cleanup-gitops-vms-non-primary.sh"
@@ -838,6 +847,10 @@ def _run_cleanup_non_primary_cluster(
         flags += " --skip-pvcs"
     if cleanup_stuck_pvcs:
         flags += " --cleanup-stuck-pvcs"
+    if recovery_vrg:
+        if not skip_pvcs:
+            raise ValueError("VRG-scoped recovery requires skip_pvcs=True")
+        flags += f" --cleanup-vrg {shlex.quote(recovery_vrg)}"
     if expected_source_cluster:
         flags += f" --expected-cluster {shlex.quote(expected_source_cluster)}"
     cmd = f"printf 'yes\\n' | {shlex.quote(str(script_path))} {flags}"
@@ -1363,36 +1376,36 @@ def _non_primary_vrg_demotion_stuck(
     # on 4.22.13-2: the old primary keeps its PVCs/DVs, never creates its
     # VolumeReplication, and the DRPC stays WaitOnUserToCleanUp. For discovered
     # apps Ramen expects the user to delete the PVCs with the workload, so the
-    # full wipe is the correct cleanup there (confirmed by Ramen/QE).
+    # recovery still needs ownership/usage proof for this VRG downstream.
     if vrg_state == "unknown" and status.get("protectedPVCs"):
         return False
     return True
 
 
 def _full_wipe_if_workload_gone(
-    kubeconfig: str, *, expected_source_cluster: str, deadline: float | None = None
+    kubeconfig: str,
+    *,
+    expected_source_cluster: str,
+    drpc_name: str = "gitops-vm-protection",
+    deadline: float | None = None,
 ) -> bool:
-    """Delete the leftover DataVolumes/PVCs once the workload is gone.
+    """Opt in to storage recovery scoped to the triggering VRG.
 
-    For discovered apps Ramen leaves ``WaitOnUserToCleanUp`` only after the user
-    has removed the workload *and* its PVCs from the cluster being cleaned up
-    (confirmed by Ramen/QE on DFBUGS-13393). The storage-preserving cleanup keeps
-    the PVCs, so when the DRPC is still waiting after it ran and no VMs or
-    virt-launcher pods remain, do the full cleanup. Returns False without
-    touching anything unless RAMENDR_SANITY_ALLOW_FULL_WIPE=1, and while the
-    workload is still present or unknown.
+    The legacy environment/helper names remain compatible. The recipient proves
+    claim membership and pod absence, and uses conditional DV/PVC/PV mutations.
+    Unknown membership is refused; this never authorizes namespace-wide teardown.
     """
     if _PRESERVE_REPLICAS or not _ALLOW_FULL_WIPE:
         return False
     if not _gitops_workload_gone(kubeconfig, deadline=deadline):
         return False
     print(
-        "  Workload is gone but Ramen is still waiting for cleanup: deleting the "
-        "leftover DataVolumes/PVCs on the old primary (discovered-app cleanup "
-        "removes the PVCs along with the workload)."
+        f"  Workload gone; requesting storage recovery scoped to VRG {drpc_name!r}. "
+        "The recipient must prove ownership and reject mounted claims."
     )
     _run_cleanup_non_primary_cluster(
-        skip_pvcs=False,
+        skip_pvcs=True,
+        recovery_vrg=drpc_name,
         expected_source_cluster=expected_source_cluster,
         deadline=deadline,
     )
@@ -1406,12 +1419,10 @@ def _try_full_wipe_for_stuck_vrg(
     expected_source_cluster: str,
     deadline: float | None = None,
 ) -> bool:
-    """Apply the Ramen #2370 workaround: full-wipe the failed-over-from spoke.
+    """Recover only proven source-replica storage for the stalled #2370 VRG.
 
-    This deletes DataVolumes/PVCs/PVs (the demoted replicas) so the VRG can
-    transition to Secondary and the hub can set PeerReady=True. It is
-    destructive to the old primary's replicas; callers must have already run
-    the storage-preserving cleanup and confirmed the workload is gone.
+    The downstream scoped recipient validates the VRG identity/state, claim
+    ownership and pod usage before conditional DV/PVC/PV deletion.
     """
     if _PRESERVE_REPLICAS or not _FULL_WIPE_ON_STUCK_VRG:
         return False
@@ -1419,11 +1430,12 @@ def _try_full_wipe_for_stuck_vrg(
         return False
     print(
         "  Ramen VRG demotion is stuck (state=Unknown/Secondary, DataReady=False, "
-        "All PVCs not ready). Applying the full-wipe workaround: deleting leftover "
-        "DataVolumes/PVCs on the failed-over-from spoke (Ramen #2370)."
+        f"All PVCs not ready). Requesting storage recovery scoped to {drpc_name!r} "
+        "on the source spoke (Ramen #2370)."
     )
     _run_cleanup_non_primary_cluster(
-        skip_pvcs=False,
+        skip_pvcs=True,
+        recovery_vrg=drpc_name,
         expected_source_cluster=expected_source_cluster,
         deadline=deadline,
     )
@@ -1621,6 +1633,7 @@ class _StagedCleanupRecovery:
                 deadline=deadline,
             ) or _full_wipe_if_workload_gone(
                 self.kubeconfig,
+                drpc_name=self.drpc_name,
                 expected_source_cluster=self.source_cluster,
                 deadline=deadline,
             )
@@ -1841,7 +1854,7 @@ def _wait_for_drpc_healthy_with_recovery(
     drpc_name: str,
     *,
     expected_cluster: str,
-    cleanup_skip_pvcs: bool = False,
+    cleanup_skip_pvcs: bool = True,
     allow_stuck_pvc_cleanup: bool = False,
     timeout_ms: int = 1_800_000,
 ):

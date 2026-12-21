@@ -18,6 +18,20 @@ FUNCTIONS = (
 FUNCTIONS = "get_cluster_kubeconfig() {" + FUNCTIONS
 
 
+PV_TRANSPORT_STUB = r"""
+cleanup_selected_pv_instances() {
+  local names pv remaining
+  names=$(printf '%s\n' "$1" | python3 -c 'import json,sys; print("\n".join(json.loads(line)["name"] for line in sys.stdin if line.strip()))')
+  while IFS= read -r pv; do
+    [[ -n "$pv" ]] || continue
+    oc delete pv "$pv" --ignore-not-found --wait=false || return 1
+  done <<< "$names"
+  remaining=$(oc get pv -o json | python3 -c 'import json,sys; print(sum(i["metadata"]["name"] in set(sys.argv[1].splitlines()) for i in json.load(sys.stdin)["items"]))' "$names")
+  [[ "$remaining" -eq 0 ]]
+}
+"""
+
+
 @pytest.fixture
 def shell(tmp_path):
     state = tmp_path / "state.json"
@@ -77,6 +91,7 @@ done('unexpected fake oc invocation',97)
         "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", os.defpath),
         "FAKE_STATE": str(state),
         "TEST_DIR": str(tmp_path),
+        "TEST_REPO_ROOT": str(ROOT),
     }
     prelude = r"""
 set -euo pipefail
@@ -88,7 +103,7 @@ sleep() { :; }
 
     def run(body):
         return subprocess.run(
-            ["bash", "-c", prelude + FUNCTIONS + "\n" + body],
+            ["bash", "-c", prelude + FUNCTIONS + PV_TRANSPORT_STUB + "\n" + body],
             env=env,
             text=True,
             capture_output=True,
@@ -100,7 +115,13 @@ sleep() { :; }
 
 @pytest.mark.parametrize(
     "args,valid",
-    [("--cleanup-stuck-pvcs", False), ("--skip-pvcs --cleanup-stuck-pvcs", True)],
+    [
+        ("--cleanup-stuck-pvcs", False),
+        ("--skip-pvcs --cleanup-stuck-pvcs", True),
+        ("--cleanup-vrg dr", False),
+        ("--skip-pvcs --cleanup-vrg dr", False),
+        ("--skip-pvcs --cleanup-vrg dr --expected-cluster ocp-primary", True),
+    ],
 )
 def test_stuck_option_is_validated_before_cluster_access(shell, args, valid):
     state, _, env = shell
@@ -148,6 +169,8 @@ def _pv(name, claim, marked=False, *, uid=None, phase="Released"):
     return {
         "metadata": {
             "name": name,
+            "uid": name + "-uid",
+            "resourceVersion": "1",
             "labels": {
                 "ramendr.openshift.io/cleanup-selected": "true",
                 "ramendr.openshift.io/cleanup-claim-uid": uid,
@@ -509,3 +532,59 @@ else:
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+
+
+@pytest.mark.parametrize("namespace", ["absent", "present"])
+@pytest.mark.parametrize(
+    "answer,authorized", [("no", False), ("yes", True), ("eof", False)]
+)
+def test_interactive_resume_requires_current_confirmation(
+    shell, namespace, answer, authorized
+):
+    state, run, _ = shell
+    data = json.loads(state.read_text())
+    data["namespace"] = namespace
+    data["pvs"] = [_pv("selected", "claim", True)]
+    state.write_text(json.dumps(data))
+    input_redirect = "</dev/null" if answer == "eof" else f'<<< "{answer}"'
+    result = run(
+        """get_cluster_kubeconfig() { :; }
+list_cluster_resources() { return 1; }
+AUTO_CONFIRM=no
+main """
+        + input_redirect
+    )
+    assert result.returncode == 0, result.stderr
+    data = json.loads(state.read_text())
+    assert any(c[:2] == ["delete", "pv"] for c in data["calls"]) is authorized
+    if not authorized:
+        assert data["pvs"][0]["metadata"]["name"] == "selected"
+        assert "Deletion cancelled" in result.stdout
+
+
+def test_scoped_mode_bypasses_namespace_wide_teardown(shell):
+    state, run, _ = shell
+    result = run("""
+REPO_ROOT="$TEST_REPO_ROOT"
+DRPC_NAMESPACE=openshift-dr-ops
+RECOVERY_VRG=drpc
+get_cluster_kubeconfig() { :; }
+list_cluster_resources() { echo UNSCOPED_LIST >&2; return 1; }
+delete_resources() { echo UNSCOPED_DELETE >&2; return 1; }
+cleanup_gitops_pvs() { echo UNSCOPED_PVS >&2; return 1; }
+python3() {
+  if [[ "$1" == "$REPO_ROOT/scripts/lib/cleanup_claims.py" ]]; then
+    echo "SCOPED_HELPER $*"
+  else
+    command python3 "$@"
+  fi
+}
+main
+""")
+    assert result.returncode == 0, result.stderr
+    assert "SCOPED_HELPER" in result.stdout and "--recover-vrg drpc" in result.stdout
+    assert "UNSCOPED" not in result.stderr
+    assert not any(
+        c[0] in {"delete", "patch", "label"}
+        for c in json.loads(state.read_text())["calls"]
+    )

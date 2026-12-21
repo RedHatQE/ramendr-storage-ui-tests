@@ -190,3 +190,39 @@ def test_live_vgr_blocks_deletion_or_finalizer_removal(appears_after_delete):
         for method, path, _ in api.calls
     )
     assert api.deleted is appears_after_delete
+
+
+def test_successive_proxy_phases_use_distinct_sockets_and_remove_stale_files(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from scripts.lib import cleanup_claims as module
+
+    sockets = []
+
+    class Process:
+        def __init__(self, args, **kwargs):
+            path = Path(
+                next(a.split("=", 1)[1] for a in args if a.startswith("--unix-socket="))
+            )
+            path.touch()
+            sockets.append(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def terminate(self):
+            pass  # Emulate an exited proxy leaving its socket behind.
+
+        def wait(self, **kwargs):
+            return 0
+
+    monkeypatch.setattr(module.subprocess, "Popen", Process)
+    for _ in range(2):
+        with module.proxy("private-config", tmp_path):
+            assert sockets[-1].exists()
+        assert not sockets[-1].exists()
+    assert sockets[0] != sockets[1]
