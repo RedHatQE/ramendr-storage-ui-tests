@@ -28,8 +28,15 @@ start). If Ramen is still there RAMENDR_SANITY_STUCK_PVC_NO_PROGRESS_SECONDS (de
 and makes at most one targeted attempt with --cleanup-stuck-pvcs. VRG-scoped storage recovery
 is considered only after another unchanged window, for the narrow #2370 signature
 or with RAMENDR_SANITY_ALLOW_FULL_WIPE=1. It gives up after
-RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS (default 900) with the progression and
+RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS (default 1800) with the progression and
 source-VM list in the failure message.
+
+Fast path: once the workload is gone, Ramen has deleted the source spoke's
+VolumeGroupReplication/VolumeReplication objects and the demoted VRG reports
+DataReady=False "All PVCs ... not ready" on two consecutive polls, the VRG-scoped
+storage recovery (--cleanup-vrg) runs immediately instead of waiting for further
+no-progress windows. It removes the old primary's DataVolumes/PVCs that Ramen needs
+gone before a discovered app can leave WaitOnUserToCleanUp (as in DFBUGS-13393).
 
 After a failover/relocate stalls with the workload already gone, the recovery wait
 escalates once to cleanup-gitops-vms-non-primary.sh --skip-pvcs --cleanup-stuck-pvcs
@@ -1044,9 +1051,15 @@ _RELOCATE_COMPLETE_TIMEOUT_MS = int(
     float(os.getenv("RAMENDR_SANITY_RELOCATE_COMPLETE_TIMEOUT_SECONDS", "1800")) * 1000
 )
 # How long the failover wait keeps driving WaitOnUserToCleanUp before giving up.
+# Ramen only reaches the stalled demoted-VRG state (VGR deleted, DataReady=False)
+# roughly 17 minutes after the failover starts (4.22.14-2 run 2026-12-24), so the
+# budget has to cover that plus the recovery itself.
 _FAILOVER_CLEANUP_TIMEOUT_MS = int(
-    float(os.getenv("RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS", "900")) * 1000
+    float(os.getenv("RAMENDR_SANITY_FAILOVER_CLEANUP_TIMEOUT_SECONDS", "1800")) * 1000
 )
+# Consecutive polls the stalled-VRG signature must hold before the fast path acts.
+_DEMOTION_STALL_CONFIRM_POLLS = 2
+_DEMOTION_RECOVERY_MAX_REFUSALS = 8
 _FAILOVER_TERMINAL_STATUS_RE = re.compile(
     r"^(?:FailedOver|Failover\s*complete|Healthy)$",
     re.IGNORECASE,
@@ -1240,6 +1253,8 @@ def _wait_for_relocate_secondary_cleared(
                     cleanup_waiting_since = last_cleanup_at
                 elif now - cleanup_waiting_since >= _STUCK_PVC_NO_PROGRESS_SECONDS:
                     recovery.evaluate(backend, deadline=deadline)
+                if last_cleanup_at is not None:
+                    recovery.recover_demotion_stall(backend, deadline=deadline)
         except _ReleaseDeadlineExpired:
             break
         except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:
@@ -1382,6 +1397,106 @@ def _non_primary_vrg_demotion_stuck(
     return True
 
 
+def _demotion_awaits_pvc_deletion(
+    kubeconfig: str, drpc_name: str, *, deadline: float | None = None
+) -> bool:
+    """Detect Ramen waiting for the user to delete the old primary's PVCs.
+
+    Seen on 4.22.14-2 (2026-12-26): the demoted VRG is desired=secondary, the
+    workload is gone, but the VolumeGroupReplication/VolumeReplication on that
+    spoke is still ``replicationState: primary`` and Ramen logs "VolumeReplication
+    cannot become Secondary, as its PersistentVolumeClaim is not marked for
+    deletion". For a discovered app that deletion is the user's step, so the
+    DRPC stays in WaitOnUserToCleanUp until the claims go. Replication objects
+    are still present here, unlike the #2370 signature. Any read failure
+    returns False (unknown state).
+    """
+    if not _gitops_workload_gone(kubeconfig, deadline=deadline):
+        return False
+    env = os.environ.copy()
+    env["KUBECONFIG"] = kubeconfig
+
+    def _get(args: list[str]):
+        try:
+            result = subprocess.run(  # noqa: S603
+                ["oc", "get", *args, "-o", "json"],  # noqa: S607
+                capture_output=True,
+                text=True,
+                timeout=_bounded_timeout(20, deadline),
+                check=False,
+                env=env,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            return None
+
+    vrg = _get(["vrg", drpc_name, "-n", _DRPC_NAMESPACE])
+    if not vrg:
+        return False
+    if (vrg.get("spec") or {}).get("replicationState", "").lower() != "secondary":
+        return False
+    if ((vrg.get("status") or {}).get("state") or "").lower() not in {
+        "unknown",
+        "secondary",
+    }:
+        return False
+    for resource in (
+        "volumegroupreplications.replication.storage.openshift.io",
+        "volumereplications.replication.storage.openshift.io",
+    ):
+        listing = _get([resource, "-n", _GITOPS_VMS_NAMESPACE])
+        if listing is None:
+            return False
+        for item in listing.get("items") or []:
+            if (item.get("spec") or {}).get(
+                "replicationState", ""
+            ).lower() == "primary":
+                return True
+    return False
+
+
+def _source_replication_gone(kubeconfig: str, *, deadline: float | None = None) -> bool:
+    """True when the source spoke has no VolumeGroupReplication/VolumeReplication.
+
+    Ramen deletes them itself once it gives up demoting the claims. While any
+    still exists the demotion is in flight and the claims must not be touched.
+    Any read failure returns False (unknown state).
+    """
+    env = os.environ.copy()
+    env["KUBECONFIG"] = kubeconfig
+    for resource in (
+        "volumegroupreplications.replication.storage.openshift.io",
+        "volumereplications.replication.storage.openshift.io",
+    ):
+        try:
+            result = subprocess.run(  # noqa: S603
+                [  # noqa: S607
+                    "oc",
+                    "get",
+                    resource,
+                    "-n",
+                    _GITOPS_VMS_NAMESPACE,
+                    "-o",
+                    "name",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_bounded_timeout(20, deadline),
+                check=False,
+                env=env,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        if result.returncode != 0 or result.stdout.strip():
+            return False
+    return True
+
+
 def _full_wipe_if_workload_gone(
     kubeconfig: str,
     *,
@@ -1426,12 +1541,15 @@ def _try_full_wipe_for_stuck_vrg(
     """
     if _PRESERVE_REPLICAS or not _FULL_WIPE_ON_STUCK_VRG:
         return False
-    if not _non_primary_vrg_demotion_stuck(kubeconfig, drpc_name, deadline=deadline):
+    if not (
+        _non_primary_vrg_demotion_stuck(kubeconfig, drpc_name, deadline=deadline)
+        or _demotion_awaits_pvc_deletion(kubeconfig, drpc_name, deadline=deadline)
+    ):
         return False
     print(
-        "  Ramen VRG demotion is stuck (state=Unknown/Secondary, DataReady=False, "
-        f"All PVCs not ready). Requesting storage recovery scoped to {drpc_name!r} "
-        "on the source spoke (Ramen #2370)."
+        "  Ramen VRG demotion is stuck (state=Unknown/Secondary; either DataReady="
+        "False 'All PVCs not ready' or Ramen waiting for the PVCs to be deleted). "
+        f"Requesting storage recovery scoped to {drpc_name!r} on the source spoke."
     )
     _run_cleanup_non_primary_cluster(
         skip_pvcs=True,
@@ -1586,9 +1704,82 @@ class _StagedCleanupRecovery:
         self.targeted_attempted = False
         self.escalated = False
         self.last_eval_at = float("-inf")
+        self.stall_polls = 0
+        self.refusals = 0
 
     def reset_window(self) -> None:
         self.classification_since = None
+
+    def recover_demotion_stall(
+        self, backend: dict[str, str], *, deadline: float
+    ) -> bool:
+        """Act at once on a provably stalled demotion (no extra no-progress window).
+
+        Ramen cannot leave WaitOnUserToCleanUp for a discovered app until the old
+        primary's DataVolumes/PVCs are gone. The state is definitive when the
+        workload is gone, Ramen has already deleted the replication objects, and
+        the demoted VRG reports DataReady=False "All PVCs ... not ready" on
+        consecutive polls. Recovery stays VRG-scoped (ownership and pod-usage
+        proof in cleanup_claims.py); it never runs on an in-flight demotion.
+        """
+        if (
+            _PRESERVE_REPLICAS
+            or not _FULL_WIPE_ON_STUCK_VRG
+            or self.escalated
+            or _drpc_blocker_is_kube_objects(backend)
+        ):
+            return False
+        if not (
+            _gitops_workload_gone(self.kubeconfig, deadline=deadline)
+            and (
+                (
+                    _source_replication_gone(self.kubeconfig, deadline=deadline)
+                    and _non_primary_vrg_demotion_stuck(
+                        self.kubeconfig, self.drpc_name, deadline=deadline
+                    )
+                )
+                or _demotion_awaits_pvc_deletion(
+                    self.kubeconfig, self.drpc_name, deadline=deadline
+                )
+            )
+        ):
+            self.stall_polls = 0
+            return False
+        self.stall_polls += 1
+        if self.stall_polls < _DEMOTION_STALL_CONFIRM_POLLS:
+            return False
+        try:
+            self.escalated = _try_full_wipe_for_stuck_vrg(
+                self.kubeconfig,
+                self.drpc_name,
+                expected_source_cluster=self.source_cluster,
+                deadline=deadline,
+            )
+        except AssertionError as exc:
+            # Observed (run of 2026-12-25 ~16 min in): the first recovery was
+            # refused with "No claim instances can be proven", while the same
+            # command accepted all claims a few minutes later. Treat only that
+            # refusal as transient; any other failure still fails the test.
+            if (
+                not any(
+                    marker in str(exc)
+                    for marker in (
+                        "No claim instances can be proven",
+                        "PVCs are still Terminating",
+                    )
+                )
+                or self.refusals >= _DEMOTION_RECOVERY_MAX_REFUSALS
+            ):
+                raise
+            self.refusals += 1
+            self.stall_polls = 0
+            reason = str(exc).split("stderr:", 1)[-1].strip()[:1500]
+            print(
+                f"  Storage recovery refused ({self.refusals}/"
+                f"{_DEMOTION_RECOVERY_MAX_REFUSALS}); retrying on a later poll: {reason}"
+            )
+            return False
+        return self.escalated
 
     def evaluate(self, backend: dict[str, str], *, deadline: float) -> None:
         now = time.monotonic()
@@ -1728,6 +1919,8 @@ def _wait_for_failover_cleanup_release(
                 and now - first_cleanup_at >= _STUCK_PVC_NO_PROGRESS_SECONDS
             ):
                 recovery.evaluate(backend, deadline=deadline)
+            if needs_cleanup and cleanup_attempted:
+                recovery.recover_demotion_stall(backend, deadline=deadline)
         except _ReleaseDeadlineExpired:
             break
         except (subprocess.TimeoutExpired, _RetryableBackendReadError, OSError) as exc:

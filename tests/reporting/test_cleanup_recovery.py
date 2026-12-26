@@ -24,6 +24,7 @@ def recovery(monkeypatch):
     monkeypatch.setattr(s, "_gitops_workload_gone", lambda *a, **kw: True)
     monkeypatch.setattr(s, "_try_full_wipe_for_stuck_vrg", lambda *a, **kw: False)
     monkeypatch.setattr(s, "_full_wipe_if_workload_gone", lambda *a, **kw: False)
+    monkeypatch.setattr(s, "_source_replication_gone", lambda *a, **kw: False)
     monkeypatch.setattr(s, "_list_stuck_pvcs_on_non_primary", lambda **kw: [])
     monkeypatch.setattr(
         s, "_run_cleanup_non_primary_cluster", lambda **kw: calls.append((clock[0], kw))
@@ -946,3 +947,134 @@ def test_automatic_recovery_dispatches_only_vrg_scoped_storage(
     assert calls[0][1]["recovery_vrg"] == (
         "drpc-under-test" if len(args) > 1 else "gitops-vm-protection"
     )
+
+
+def _stalled_demotion(
+    monkeypatch,
+    *,
+    stuck=lambda *a, **kw: True,
+    replication_gone=True,
+    awaits_pvc_deletion=False,
+):
+    monkeypatch.setattr(
+        s, "_demotion_awaits_pvc_deletion", lambda *a, **kw: awaits_pvc_deletion
+    )
+    monkeypatch.setattr(
+        s, "_STUCK_PVC_NO_PROGRESS_SECONDS", 100
+    )  # window never elapses
+    monkeypatch.setattr(
+        s, "_source_replication_gone", lambda *a, **kw: replication_gone
+    )
+    monkeypatch.setattr(s, "_non_primary_vrg_demotion_stuck", stuck)
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        ORIGINAL_HELPERS["_try_full_wipe_for_stuck_vrg"],
+    )
+
+
+def test_stalled_demotion_recovers_without_waiting_for_no_progress_window(
+    recovery, monkeypatch
+):
+    _, calls, _, page, _ = recovery
+    _stalled_demotion(monkeypatch)
+    _release(page)
+    assert [t for t, kw in calls if kw.get("recovery_vrg")] == [1]
+    assert not [kw for _, kw in calls if kw.get("cleanup_stuck_pvcs")]
+
+
+def test_stalled_demotion_waits_while_replication_still_exists(recovery, monkeypatch):
+    _, calls, _, page, _ = recovery
+    _stalled_demotion(monkeypatch, replication_gone=False)
+    _release(page)
+    assert not [kw for _, kw in calls if kw.get("recovery_vrg")]
+
+
+def test_stalled_demotion_needs_consecutive_polls(recovery, monkeypatch):
+    _, calls, _, page, _ = recovery
+    seen = []
+
+    def blip(*a, **kw):
+        seen.append(1)
+        return len(seen) != 2  # stuck, clear, stuck, stuck...
+
+    _stalled_demotion(monkeypatch, stuck=blip)
+    _release(page)
+    assert [t for t, kw in calls if kw.get("recovery_vrg")] == [3]
+
+
+def test_stalled_demotion_respects_preserve_replicas(recovery, monkeypatch):
+    _, calls, _, page, _ = recovery
+    _stalled_demotion(monkeypatch)
+    monkeypatch.setattr(s, "_PRESERVE_REPLICAS", True)
+    _release(page)
+    assert not [kw for _, kw in calls if kw.get("recovery_vrg")]
+
+
+def test_stalled_demotion_retries_a_transient_ownership_refusal(recovery, monkeypatch):
+    _, calls, _, page, _ = recovery
+    _stalled_demotion(monkeypatch)
+    attempts = []
+
+    def refused_once(*a, **kw):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise AssertionError(
+                "failed.\nstderr:\nTargeted cleanup refused/incomplete: "
+                "No claim instances can be proven to belong to this VRG"
+            )
+        return True
+
+    monkeypatch.setattr(s, "_try_full_wipe_for_stuck_vrg", refused_once)
+    _release(page)
+    assert len(attempts) == 2
+
+
+def test_stalled_demotion_does_not_swallow_other_cleanup_failures(
+    recovery, monkeypatch
+):
+    _, calls, _, page, _ = recovery
+    _stalled_demotion(monkeypatch)
+
+    def broken(*a, **kw):
+        raise AssertionError("Source workload is present or unknown")
+
+    monkeypatch.setattr(s, "_try_full_wipe_for_stuck_vrg", broken)
+    with pytest.raises(AssertionError, match="Source workload"):
+        _release(page)
+
+
+def test_demotion_waiting_for_pvc_deletion_recovers_even_with_replication_present(
+    recovery, monkeypatch
+):
+    """4.22.14-2: VGR still primary, Ramen waits for the user to delete the PVCs."""
+    _, calls, _, page, _ = recovery
+    _stalled_demotion(
+        monkeypatch,
+        stuck=lambda *a, **kw: False,
+        replication_gone=False,
+        awaits_pvc_deletion=True,
+    )
+    _release(page)
+    assert [t for t, kw in calls if kw.get("recovery_vrg")] == [1]
+
+
+def test_demotion_waiting_for_pvc_deletion_needs_consecutive_polls(
+    recovery, monkeypatch
+):
+    _, calls, _, page, _ = recovery
+    seen = []
+
+    def blip(*a, **kw):
+        seen.append(1)
+        return len(seen) != 2
+
+    _stalled_demotion(
+        monkeypatch,
+        stuck=lambda *a, **kw: False,
+        replication_gone=False,
+        awaits_pvc_deletion=False,
+    )
+    monkeypatch.setattr(s, "_demotion_awaits_pvc_deletion", blip)
+    _release(page)
+    assert [t for t, kw in calls if kw.get("recovery_vrg")] == [3]

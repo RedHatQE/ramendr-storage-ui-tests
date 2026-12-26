@@ -219,6 +219,71 @@ def test_unknown_membership_fails_closed(proof):
     assert all(method == "GET" for method, _, _ in api.calls)
 
 
+def _discovered_app_vrg(api):
+    """A demoted VRG as seen in the field: negative-only selector, nothing tracked."""
+    api.vrg["status"]["state"] = "Unknown"
+    api.vrg["status"]["protectedPVCs"] = []
+    api.vrg["spec"]["pvcSelector"] = {
+        "matchExpressions": [
+            {
+                "key": "velero.io/exclude-from-backup",
+                "operator": "NotIn",
+                "values": ["true"],
+            }
+        ]
+    }
+    api.claims["replica"]["metadata"]["labels"].update(
+        {
+            "ramendr.openshift.io/consistency-group": "cg1",
+            "volumegroupreplication-owner": "vgr-cg1-dr",
+        }
+    )
+
+
+def test_vrg_recovery_accepts_ramen_group_labels_for_negative_only_selector():
+    api = StorageAPI()
+    _discovered_app_vrg(api)
+    recover_vrg_storage(
+        "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+    )
+    assert set(api.claims) == set(api.dvs) == set(api.volumes) == {"independent"}
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {"volumegroupreplication-owner": "vgr-cg1-dr"},
+        {"ramendr.openshift.io/consistency-group": "cg1"},
+        {
+            "ramendr.openshift.io/consistency-group": "cg1",
+            "volumegroupreplication-owner": "vgr-cg1-other-dr",
+        },
+        {
+            "ramendr.openshift.io/consistency-group": "cg1",
+            "volumegroupreplication-owner": "vgr-cg2-dr",
+        },
+    ],
+)
+def test_ramen_group_labels_must_match_this_vrg_exactly(labels):
+    api = StorageAPI()
+    _discovered_app_vrg(api)
+    api.claims["replica"]["metadata"]["labels"] = {"app": "dr", **labels}
+    with pytest.raises(CleanupError, match="proven to belong"):
+        recover_vrg_storage("dr", "openshift-dr-ops", "gitops-vms", api)
+    assert all(method == "GET" for method, _, _ in api.calls)
+
+
+def test_ramen_group_labels_do_not_override_an_excluding_selector():
+    api = StorageAPI()
+    _discovered_app_vrg(api)
+    api.claims["replica"]["metadata"]["labels"]["velero.io/exclude-from-backup"] = (
+        "true"
+    )
+    with pytest.raises(CleanupError, match="proven to belong"):
+        recover_vrg_storage("dr", "openshift-dr-ops", "gitops-vms", api)
+    assert all(method == "GET" for method, _, _ in api.calls)
+
+
 def prepare_selected_pv(api):
     del api.claims["replica"]
     pv = api.volumes["replica"]
@@ -302,3 +367,56 @@ def test_pv_resume_refuses_non_virt_pod_references_even_after_claim_disappears()
     with pytest.raises(CleanupError, match="referenced by a pod"):
         cleanup_selected_pvs(selected, "gitops-vms", api)
     assert all(method == "GET" for method, _, _ in api.calls)
+
+
+class HeldByRamenAPI(StorageAPI):
+    """A claim carries a protection finalizer until Ramen releases it."""
+
+    def __init__(self, release_after_polls=None):
+        super().__init__()
+        self.polls = 0
+        self.release_after = release_after_polls
+        self.claims["replica"]["metadata"]["finalizers"] = ["ramen-protection"]
+
+    def __call__(self, method, path, body=None, patch=False):
+        if path.endswith("/persistentvolumeclaims/replica"):
+            if method == "DELETE":
+                self.calls.append((method, path, deepcopy(body)))
+                self.claims["replica"]["metadata"]["deletionTimestamp"] = "now"
+                return {}
+            if (
+                method == "GET"
+                and "replica" in self.claims
+                and "deletionTimestamp" in self.claims["replica"]["metadata"]
+            ):
+                self.polls += 1
+                if self.release_after is not None and self.polls > self.release_after:
+                    del self.claims["replica"]
+                    self.volumes["replica"]["status"]["phase"] = "Released"
+                    return None
+        return super().__call__(method, path, body, patch)
+
+
+def test_recovery_waits_for_ramen_and_never_strips_pvc_finalizers():
+    api = HeldByRamenAPI(release_after_polls=3)
+    recover_vrg_storage(
+        "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+    )
+    assert "replica" not in api.claims
+    assert not [
+        1
+        for method, path, body in api.calls
+        if method == "PATCH"
+        and "/persistentvolumeclaims/" in path
+        and any(op.get("path") == "/metadata/finalizers" for op in body or [])
+    ]
+
+
+def test_recovery_fails_clearly_when_ramen_never_releases_the_claim(monkeypatch):
+    monkeypatch.setenv("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "15")
+    api = HeldByRamenAPI(release_after_polls=None)
+    with pytest.raises(CleanupError, match="PVCs are still Terminating"):
+        recover_vrg_storage(
+            "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+        )
+    assert api.claims["replica"]["metadata"]["finalizers"] == ["ramen-protection"]

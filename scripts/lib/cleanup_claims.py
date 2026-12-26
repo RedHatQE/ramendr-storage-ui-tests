@@ -8,6 +8,7 @@ import argparse
 from contextlib import contextmanager
 import http.client
 import json
+import os
 from pathlib import Path
 import signal
 import socket
@@ -197,12 +198,16 @@ def cleanup_selected_pvs(selected, namespace, request, sleep=time.sleep, *, scop
         )
 
 
-def selector_matches(selector, labels):
-    # An empty/negative-only namespace-wide selector is not ownership evidence.
+def selector_matches(selector, labels, *, allow_negative_only=False):
+    # An empty/negative-only namespace-wide selector is not ownership evidence
+    # on its own. allow_negative_only is for callers that already hold other
+    # proof of ownership and only need the selector not to exclude the claim.
     matches = selector.get("matchLabels") or {}
     expressions = selector.get("matchExpressions") or []
-    if not matches and not any(
-        e.get("operator") in {"In", "Exists"} for e in expressions
+    if (
+        not allow_negative_only
+        and not matches
+        and not any(e.get("operator") in {"In", "Exists"} for e in expressions)
     ):
         return False
     if any(labels.get(k) != v for k, v in matches.items()):
@@ -234,9 +239,48 @@ def vrg_owns_claim(vrg, namespace, claim):
         return True
     spec = vrg.get("spec") or {}
     namespaces = spec.get("protectedNamespaces") or [vrg["metadata"].get("namespace")]
-    return namespace in namespaces and selector_matches(
-        spec.get("pvcSelector") or {}, md.get("labels") or {}
+    labels = md.get("labels") or {}
+    if namespace not in namespaces:
+        return False
+    if selector_matches(spec.get("pvcSelector") or {}, labels):
+        return True
+    # Discovered apps use a negative-only selector (velero.io/exclude-from-backup
+    # NotIn true), and a demoted VRG stuck in state Unknown records no
+    # protectedPVCs. Ramen itself stamps every claim it protects with the
+    # consistency-group id and the VGR owner name "vgr-<group>-<vrg name>"; an
+    # exact match of both is direct proof of membership, and the selector must
+    # still not exclude the claim.
+    group = labels.get("ramendr.openshift.io/consistency-group") or ""
+    owner = labels.get("volumegroupreplication-owner") or ""
+    vrg_name = vrg["metadata"].get("name") or ""
+    return bool(
+        group
+        and vrg_name
+        and owner == f"vgr-{group}-{vrg_name}"
+        and selector_matches(
+            spec.get("pvcSelector") or {}, labels, allow_negative_only=True
+        )
     )
+
+
+def explain_unowned_claims(vrg, namespace, claims):
+    """One-line, secret-free reason per claim, so a refusal is diagnosable."""
+    spec = vrg.get("spec") or {}
+    state = (vrg.get("status") or {}).get("state")
+    parts = [
+        f"VRG {vrg['metadata'].get('name')} state={state!r} "
+        f"protectedNamespaces={spec.get('protectedNamespaces')!r} "
+        f"pvcSelector={spec.get('pvcSelector')!r} claims_seen={len(claims)}"
+    ]
+    for claim in claims[:12]:
+        labels = claim["metadata"].get("labels") or {}
+        group = labels.get("ramendr.openshift.io/consistency-group")
+        owner = labels.get("volumegroupreplication-owner")
+        parts.append(
+            f"{claim['metadata'].get('name')}: group={group!r} owner={owner!r} "
+            f"expected_owner={'vgr-%s-%s' % (group, vrg['metadata'].get('name'))!r}"
+        )
+    return "; ".join(parts)
 
 
 def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.sleep):
@@ -315,7 +359,8 @@ def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.slee
                 )
         if not pending:
             raise CleanupError(
-                "No claim instances can be proven to belong to this VRG; operator storage cleanup required"
+                "No claim instances can be proven to belong to this VRG; operator storage cleanup required. "
+                + explain_unowned_claims(vrg, namespace, claims["items"])
             )
         cleanup_selected_pvs(pending, namespace, request, sleep=sleep, scope=guard_pv)
         return
@@ -405,6 +450,10 @@ def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.slee
         scope=guard,
         allow_live_vgr=True,
         selection_vrg_uid=vrg["metadata"]["uid"],
+        mark_then_wait=True,
+        release_wait_seconds=float(
+            os.environ.get("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "420")
+        ),
     )
     # Scope PV handoff to the exact claim UIDs just recovered, not the namespace.
     volumes = request("GET", "/api/v1/persistentvolumes")
@@ -462,7 +511,19 @@ def cleanup_selected(
     scope=None,
     allow_live_vgr=False,
     selection_vrg_uid=None,
+    mark_then_wait=False,
+    release_wait_seconds=0,
 ):
+    """Delete the selected claims.
+
+    ``mark_then_wait`` is for a VRG that is being demoted: Ramen refuses to demote
+    ("PersistentVolumeClaim is not marked for deletion") until the user deletes the
+    claims, and it needs the protection finalizers to stay until the group is
+    demoted at the storage level. So every claim is only marked for deletion, then
+    we wait for Ramen to release them. Finalizers are NEVER stripped on this path:
+    doing so removed the claims before the demote and left the old side's group
+    primary, which later broke replication after relocate.
+    """
     base = f"/api/v1/namespaces/{quote(namespace, safe='')}/"
     pvcs = base + "persistentvolumeclaims/"
     seen = set()
@@ -490,6 +551,7 @@ def cleanup_selected(
             scope(next(i for i in selected if i["name"] == name), current)
         ensure_claim_unused(namespace, current, request, allow_live_vgr=allow_live_vgr)
 
+    waiting = []
     for item in selected:
         name, uid = item["name"], item["uid"]
         resource = pvcs + quote(name, safe="")
@@ -536,6 +598,20 @@ def cleanup_selected(
             )
         if not current:
             continue
+        if mark_then_wait:
+            print(f"Marking PVC for deletion: {name} (UID {uid})", flush=True)
+            md = current["metadata"]
+            request(
+                "DELETE",
+                resource,
+                {
+                    "apiVersion": "v1",
+                    "kind": "DeleteOptions",
+                    "preconditions": {k: md[k] for k in ("uid", "resourceVersion")},
+                },
+            )
+            waiting.append((name, uid, resource))
+            continue
         print(f"Deleting classified PVC instance: {name} (UID {uid})", flush=True)
         delete_instance(
             resource,
@@ -544,6 +620,28 @@ def cleanup_selected(
             lambda c: ensure_unused(name, c),
             version=item["resourceVersion"],
             sleep=sleep,
+        )
+    polls = max(1, int(release_wait_seconds // 5)) if waiting else 0
+    for _ in range(polls):
+        remaining = []
+        for name, uid, resource in waiting:
+            current = request("GET", resource)
+            if current is None:
+                continue
+            if current["metadata"].get("uid") != uid:
+                raise CleanupError(f"{name} was replaced; replacement is untouched")
+            ensure_unused(name, current)
+            remaining.append((name, uid, resource))
+        waiting = remaining
+        if not waiting:
+            return
+        sleep(5)
+    if waiting:
+        raise CleanupError(
+            "PVCs are still Terminating after "
+            f"{release_wait_seconds}s ({', '.join(n for n, _, _ in waiting)}); Ramen has "
+            "not released them. Finalizers were left in place on purpose so the group "
+            "can still be demoted."
         )
 
 

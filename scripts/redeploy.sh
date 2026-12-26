@@ -1214,9 +1214,34 @@ run_post_pattern_steps() {
 
   wait_for_convergence
   stabilize_windows_edge_vms
+  if [[ "${SKIP_DR_VALIDATION:-0}" != "1" ]]; then
+    run_protection_gate || return 1
+  fi
   setup_dr_validation
   show_status
   log "Post-pattern deploy steps complete!"
+}
+
+run_protection_gate() {
+  local gate="$REPO_ROOT/scripts/dr-validation/protection-gate.sh"
+  if [[ "${SKIP_PROTECTION_GATE:-0}" == "1" ]]; then
+    warn "SKIP_PROTECTION_GATE=1 — not checking that the DRPC is Protected."
+    return 0
+  fi
+  if [[ ! -x "$gate" ]]; then
+    err "Protection gate script not found: $gate"
+    return 1
+  fi
+  log "Protection gate: waiting for the DRPC to be Protected (auto-repairs the known VGR race)..."
+  if ! HUB_INSTALL_DIR="$HUB_INSTALL_DIR" \
+    PRIMARY_INSTALL_DIR="$PRIMARY_INSTALL_DIR" \
+    SECONDARY_INSTALL_DIR="$SECONDARY_INSTALL_DIR" \
+    "$gate"; then
+    err "Protection gate failed: the DRPC is not Protected. Do NOT run smoke/sanity on this environment."
+    err "Read the [protection-gate] lines above; backups of anything it removed are under ~/ramendr-backups/protection-gate-*."
+    return 1
+  fi
+  return 0
 }
 
 stabilize_windows_edge_vms() {
