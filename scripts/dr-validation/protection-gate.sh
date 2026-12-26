@@ -96,8 +96,15 @@ while (( SECONDS - start < WAIT )); do
   elapsed=$(( SECONDS - start ))
   log "not protected yet (${elapsed}s): $(drpc_state)"
   if (( ! remedied && elapsed >= REMEDY_AFTER )); then
-    if vgr_signature; then remedy; remedied=1; [[ $CHECK_ONLY -eq 1 ]] && exit 2
-    else log "no known VGR signature after ${REMEDY_AFTER}s; waiting without touching anything"; remedied=1; fi
+    if vgr_signature; then
+      if [[ "$(unbound_claims)" != "0" ]]; then
+        log "VGR signature seen but $(unbound_claims) claim(s) are not Bound yet; not touching anything"
+      else
+        remedy; remedied=1; [[ $CHECK_ONLY -eq 1 ]] && exit 2
+      fi
+    else
+      log "no known VGR signature; waiting without touching anything"
+    fi
   fi
   sleep 30
 done
