@@ -1228,7 +1228,7 @@ run_protection_gate() {
     warn "SKIP_PROTECTION_GATE=1 — not checking that the DRPC is Protected."
     return 0
   fi
-  if [[ ! -x "$gate" ]]; then
+  if [[ ! -f "$gate" ]]; then
     err "Protection gate script not found: $gate"
     return 1
   fi
@@ -1236,7 +1236,7 @@ run_protection_gate() {
   if ! HUB_INSTALL_DIR="$HUB_INSTALL_DIR" \
     PRIMARY_INSTALL_DIR="$PRIMARY_INSTALL_DIR" \
     SECONDARY_INSTALL_DIR="$SECONDARY_INSTALL_DIR" \
-    "$gate"; then
+    bash "$gate"; then
     err "Protection gate failed: the DRPC is not Protected. Do NOT run smoke/sanity on this environment."
     err "Read the [protection-gate] lines above; backups of anything it removed are under ~/ramendr-backups/protection-gate-*."
     return 1
