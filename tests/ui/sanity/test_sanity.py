@@ -200,6 +200,7 @@ _HAMMERDB_OLTP_FRESHNESS_MAX_AGE_SECONDS = float(
     os.getenv("RAMENDR_SANITY_HAMMERDB_FRESHNESS_MAX_AGE_SECONDS", "60")
 )
 _hammerdb_oltp_started = False
+_hammerdb_oltp_synced = False
 
 #: Shown verbatim in every Jira Test Result's "Test function" line reported
 #: from this module -- both DR scenarios (failover, relocate) are reported
@@ -1054,7 +1055,10 @@ def _wait_for_sync_after_load(
     deadline = time.monotonic() + limit
     last = None
     while True:
-        last = _drpc_last_group_sync_utc()
+        try:
+            last = _drpc_last_group_sync_utc()
+        except (_RetryableBackendReadError, subprocess.TimeoutExpired, OSError) as exc:
+            print(f"  Replication sync read unavailable; retrying: {exc}")
         if last is not None and last >= needed:
             print(
                 f"  Replication sync {last.isoformat()} is newer than the live "
@@ -1068,7 +1072,9 @@ def _wait_for_sync_after_load(
             f"(lastGroupSyncTime={last.isoformat() if last else None}, "
             f"need >= {needed.isoformat()})."
         )
-        time.sleep(_SYNC_AFTER_LOAD_POLL_SECONDS)
+        time.sleep(
+            min(_SYNC_AFTER_LOAD_POLL_SECONDS, max(0, deadline - time.monotonic()))
+        )
     pytest.fail(
         f"No replication sync newer than {needed.isoformat()} within {limit:.0f}s "
         f"(lastGroupSyncTime={last.isoformat() if last else None}). Starting DR now "
@@ -1851,30 +1857,30 @@ class _StagedCleanupRecovery:
                 deadline=deadline,
             )
         except AssertionError as exc:
-            # Observed (run of 2026-12-25 ~16 min in): the first recovery was
-            # refused with "No claim instances can be proven", while the same
-            # command accepted all claims a few minutes later. Treat only that
-            # refusal as transient; any other failure still fails the test.
-            if (
-                not any(
-                    marker in str(exc)
-                    for marker in (
-                        "No claim instances can be proven",
-                        "PVCs are still Terminating",
-                    )
-                )
-                or self.refusals >= _DEMOTION_RECOVERY_MAX_REFUSALS
-            ):
-                raise
-            self.refusals += 1
-            self.stall_polls = 0
-            reason = str(exc).split("stderr:", 1)[-1].strip()[:1500]
-            print(
-                f"  Storage recovery refused ({self.refusals}/"
-                f"{_DEMOTION_RECOVERY_MAX_REFUSALS}); retrying on a later poll: {reason}"
-            )
+            self._handle_recovery_refusal(exc, deadline=deadline)
             return False
         return self.escalated
+
+    def _handle_recovery_refusal(self, exc: AssertionError, *, deadline: float) -> None:
+        if (
+            not any(
+                marker in str(exc)
+                for marker in (
+                    "No claim instances can be proven",
+                    "PVCs are still Terminating",
+                )
+            )
+            or self.refusals >= _DEMOTION_RECOVERY_MAX_REFUSALS
+            or time.monotonic() >= deadline
+        ):
+            raise exc
+        self.refusals += 1
+        self.stall_polls = 0
+        reason = str(exc).split("stderr:", 1)[-1].strip()[:1500]
+        print(
+            f"  Storage recovery refused ({self.refusals}/"
+            f"{_DEMOTION_RECOVERY_MAX_REFUSALS}); retrying on a later poll: {reason}"
+        )
 
     def evaluate(self, backend: dict[str, str], *, deadline: float) -> None:
         now = time.monotonic()
@@ -1912,17 +1918,20 @@ class _StagedCleanupRecovery:
             time.monotonic() - self.classification_since
             >= _STUCK_PVC_NO_PROGRESS_SECONDS
         ):
-            self.escalated = _try_full_wipe_for_stuck_vrg(
-                self.kubeconfig,
-                self.drpc_name,
-                expected_source_cluster=self.source_cluster,
-                deadline=deadline,
-            ) or _full_wipe_if_workload_gone(
-                self.kubeconfig,
-                drpc_name=self.drpc_name,
-                expected_source_cluster=self.source_cluster,
-                deadline=deadline,
-            )
+            try:
+                self.escalated = _try_full_wipe_for_stuck_vrg(
+                    self.kubeconfig,
+                    self.drpc_name,
+                    expected_source_cluster=self.source_cluster,
+                    deadline=deadline,
+                ) or _full_wipe_if_workload_gone(
+                    self.kubeconfig,
+                    drpc_name=self.drpc_name,
+                    expected_source_cluster=self.source_cluster,
+                    deadline=deadline,
+                )
+            except AssertionError as exc:
+                self._handle_recovery_refusal(exc, deadline=deadline)
 
 
 def _wait_for_failover_cleanup_release(
@@ -2571,11 +2580,13 @@ def _wait_until_hammerdb_oltp_ready(snapshot_root: Path) -> None:
 
 
 def _require_hammerdb_oltp_recording(*, force: bool = False) -> None:
-    """Fail fast when the UI DR test runs without live HammerDB writers."""
+    """Require live HammerDB writers and a successful later replication sync."""
+    global _hammerdb_oltp_synced
     if not hammerdb_mode_active() or _SKIP_DR_TIMESTAMP_VALIDATION:
         return
-    if _hammerdb_oltp_started and not force:
+    if _hammerdb_oltp_started and _hammerdb_oltp_synced and not force:
         return
+    _hammerdb_oltp_synced = False
     with tempfile.TemporaryDirectory(prefix="hammerdb-oltp-check-") as raw:
         try:
             _wait_until_hammerdb_oltp_ready(Path(raw))
@@ -2586,6 +2597,8 @@ def _require_hammerdb_oltp_recording(*, force: bool = False) -> None:
                 f"{exc}\nRun test_hammerdb_oltp_ready_before_dr first, or "
                 "./scripts/dr-validation/start-hammerdb-load-incluster.sh."
             )
+    _wait_for_sync_after_load(datetime.now(timezone.utc))
+    _hammerdb_oltp_synced = True
 
 
 @pytest.fixture(scope="module")
@@ -2626,7 +2639,7 @@ class TestUiSanity:
 
     def test_hammerdb_oltp_ready_before_dr(self, page, tmp_path):
         """Start HammerDB writers after DRPC is Healthy; wait until audit is live."""
-        global _hammerdb_oltp_started
+        global _hammerdb_oltp_started, _hammerdb_oltp_synced
         if not hammerdb_mode_active():
             pytest.skip("HammerDB DR validation is disabled")
         if _SKIP_DR_TIMESTAMP_VALIDATION:
@@ -2660,6 +2673,7 @@ class TestUiSanity:
             timeout_ms=_DRPC_HEALTHY_TIMEOUT_MS,
         )
 
+        _hammerdb_oltp_synced = False
         _hammerdb_oltp_started = True
         started = start_hammerdb_load(kubeconfig=HUB_KUBECONFIG)
         assert started.returncode == 0, (
@@ -2669,6 +2683,7 @@ class TestUiSanity:
         )
         _wait_until_hammerdb_oltp_ready(tmp_path / "hammerdb-oltp")
         _wait_for_sync_after_load(datetime.now(timezone.utc))
+        _hammerdb_oltp_synced = True
 
     def test_sanity_disaster_recovery_ui(self, page):
         """Sanity DR UI walkthrough after smoke: reach DR view and verify actions."""

@@ -160,10 +160,8 @@ def compare_cross_disk_coherence(
 ) -> list[str]:
     """Detect split-brain DR where only one disk's data appears to have survived.
 
-    With ``tail_loss_tolerated`` the audit sequence and timestamp comparisons are
-    skipped: losing the newest writes lowers the audit sequence while the workload,
-    restarted on the new primary, keeps raising the TPC-C counters, which is not a
-    data-disk-only recovery. The dual-disk metadata check still applies.
+    Tolerated tail loss can explain a lower audit sequence alongside advancing
+    TPC-C counters. Independent disk metadata and OS-disk-only checks still apply.
 
     For dual-disk HammerDB (TPC-C on the data disk, audit on the OS disk), both sides
     should advance together under normal load. A large delta on one side with no
@@ -183,9 +181,6 @@ def compare_cross_disk_coherence(
             "omits or clears dual_disk metadata"
         )
         return inconsistencies
-    if tail_loss_tolerated:
-        return inconsistencies
-
     before_seq = _last_audit_seq(before)
     after_seq = _last_audit_seq(after)
     if before_seq is None or after_seq is None:
@@ -207,7 +202,7 @@ def compare_cross_disk_coherence(
             f"({', '.join(_TPCC_MUTABLE_COUNTERS)}) did not increase "
             "(possible OS-disk-only recovery)"
         )
-    if tpcc_advanced and audit_delta <= 0:
+    if tpcc_advanced and audit_delta <= 0 and not tail_loss_tolerated:
         advanced = ", ".join(
             f"{table}+{tpcc_deltas[table]}"
             for table in _TPCC_MUTABLE_COUNTERS
@@ -354,7 +349,7 @@ def tolerated_tail_loss(
     surviving_seqs = [
         r.seq for r in before_records if (r.seq, _utc(r.timestamp)) in survivors
     ]
-    if any(r.seq < max(surviving_seqs, default=0) for r in lost):
+    if not surviving_seqs or any(r.seq < max(surviving_seqs) for r in lost):
         return None
     oldest = min(_utc(r.timestamp) for r in lost)
     rpo_seconds = (cutoff_dt - oldest).total_seconds()
@@ -427,10 +422,18 @@ def validate_snapshot_file(
                 tail_loss_tolerated=tail_loss is not None,
             )
             if tail_loss is not None:
-                # Only the newest writes were lost, within the RPO tolerance: the
-                # shorter audit log and the lower TPC-C counts are that same loss.
+                # Recent OLTP tail loss can reduce append-only transaction tables,
+                # but cannot explain loss from the static TPC-C dataset.
                 missing_count = 0
-                report.tpcc_regressions = []
+                report.tpcc_regressions = compare_tpcc_counts(
+                    {
+                        table: count
+                        for table, count in (before_snapshot.get("tpcc") or {}).items()
+                        if table not in _TPCC_MUTABLE_COUNTERS
+                        or table not in report.tpcc_counts
+                    },
+                    report.tpcc_counts,
+                )
     report.tpcc_regressions.extend(validate_tpcc_populated(report.tpcc_counts))
 
     max_gap = report.max_seq_gap()

@@ -70,6 +70,8 @@ def test_forced_readiness_rechecks_writers_started_before_failover(monkeypatch):
     monkeypatch.setattr(sanity, "hammerdb_mode_active", lambda: True)
     monkeypatch.setattr(sanity, "_SKIP_DR_TIMESTAMP_VALIDATION", False)
     monkeypatch.setattr(sanity, "_hammerdb_oltp_started", True)
+    monkeypatch.setattr(sanity, "_hammerdb_oltp_synced", True)
+    monkeypatch.setattr(sanity, "_wait_for_sync_after_load", lambda _: None)
     calls = []
     monkeypatch.setattr(sanity, "_wait_until_hammerdb_oltp_ready", calls.append)
     sanity._require_hammerdb_oltp_recording()

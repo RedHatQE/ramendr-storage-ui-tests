@@ -1115,3 +1115,41 @@ def test_demotion_waiting_for_pvc_deletion_needs_consecutive_polls(
     monkeypatch.setattr(s, "_demotion_awaits_pvc_deletion", blip)
     _release(page)
     assert [t for t, kw in calls if kw.get("recovery_vrg")] == [3]
+
+
+@pytest.mark.parametrize(
+    "helper", ["_try_full_wipe_for_stuck_vrg", "_full_wipe_if_workload_gone"]
+)
+@pytest.mark.parametrize(
+    "message",
+    [
+        "PVCs are still Terminating",
+        "No claim instances can be proven",
+        "unrelated cleanup failure",
+    ],
+)
+def test_evaluate_shares_recovery_refusal_policy(
+    recovery, monkeypatch, helper, message
+):
+    clock = recovery[0]
+    staged = s._StagedCleanupRecovery("fake", "ocp-primary", "test")
+    staged.classification_since = 0
+    clock[0] = 3
+    calls = []
+
+    def attempt(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise AssertionError(message)
+        return True
+
+    monkeypatch.setattr(s, helper, attempt)
+    if message == "unrelated cleanup failure":
+        with pytest.raises(AssertionError, match=message):
+            staged.evaluate({}, deadline=100)
+        return
+    staged.evaluate({}, deadline=100)
+    assert not staged.escalated and staged.refusals == 1
+    clock[0] += 3
+    staged.evaluate({}, deadline=100)
+    assert staged.escalated and len(calls) == 2

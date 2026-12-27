@@ -622,7 +622,8 @@ def cleanup_selected(
             sleep=sleep,
         )
     polls = max(1, int(release_wait_seconds // 5)) if waiting else 0
-    for _ in range(polls):
+    # Include a read after the final sleep, preserving identity/usage checks.
+    for poll in range(polls + 1 if waiting else 0):
         remaining = []
         for name, uid, resource in waiting:
             current = request("GET", resource)
@@ -635,7 +636,8 @@ def cleanup_selected(
         waiting = remaining
         if not waiting:
             return
-        sleep(5)
+        if poll < polls:
+            sleep(5)
     if waiting:
         raise CleanupError(
             "PVCs are still Terminating after "

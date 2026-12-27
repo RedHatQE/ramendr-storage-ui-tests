@@ -420,3 +420,30 @@ def test_recovery_fails_clearly_when_ramen_never_releases_the_claim(monkeypatch)
             "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
         )
     assert api.claims["replica"]["metadata"]["finalizers"] == ["ramen-protection"]
+
+
+def test_recovery_reads_claims_after_last_release_sleep(monkeypatch):
+    monkeypatch.setenv("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "15")
+    api = HeldByRamenAPI(release_after_polls=3)
+    recover_vrg_storage(
+        "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+    )
+    assert "replica" not in api.claims
+
+
+@pytest.mark.parametrize("change", ["uid", "usage"])
+def test_final_release_read_preserves_identity_and_usage_checks(monkeypatch, change):
+    monkeypatch.setenv("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "15")
+    api = HeldByRamenAPI()
+    sleeps = []
+
+    def sleep(_):
+        sleeps.append(1)
+        if len(sleeps) == 3:
+            if change == "uid":
+                api.claims["replica"]["metadata"]["uid"] = "replacement"
+            else:
+                api.mounted.add("replica")
+
+    with pytest.raises(CleanupError, match="replaced|mounted"):
+        recover_vrg_storage("dr", "openshift-dr-ops", "gitops-vms", api, sleep=sleep)

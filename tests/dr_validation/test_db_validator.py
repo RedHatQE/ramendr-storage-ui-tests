@@ -498,3 +498,37 @@ def test_cross_disk_skips_audit_heuristic_only_when_tail_loss_is_tolerated() -> 
 
     cleared = _snapshot([{"seq": 4, **row}], storage={"dual_disk": False})
     assert compare_cross_disk_coherence(before, cleared, tail_loss_tolerated=True)
+
+
+def test_tolerated_tail_loss_still_detects_os_disk_only_recovery():
+    before = _snapshot(_rows(1, 10), tpcc={"orders": 900}, storage={"dual_disk": True})
+    after = _snapshot(_rows(1, 11), tpcc={"orders": 850}, storage={"dual_disk": True})
+    issues = compare_cross_disk_coherence(before, after, tail_loss_tolerated=True)
+    assert any("OS-disk-only" in issue for issue in issues)
+
+
+@pytest.mark.parametrize(
+    "table", ["customer", "warehouse", "district", "stock", "item"]
+)
+def test_tail_loss_does_not_waive_static_table_loss(tmp_path, table):
+    _loss_case(tmp_path, _rows(1, 14), tolerance=900)
+    path = tmp_path / "after.json"
+    snapshot = json.loads(path.read_text())
+    snapshot["tpcc"][table] -= 1
+    _write_snapshot(path, snapshot)
+    result = validate_snapshot_file(
+        path,
+        before_path=tmp_path / "before.json",
+        interval=10,
+        cutoff_utc="2026-06-15T12:00:21Z",
+        tail_loss_tolerance_seconds=900,
+    )
+    assert result["tolerated_tail_loss"] is not None
+    assert not result["ok"]
+    assert any(issue.startswith(table + ":") for issue in result["tpcc_regressions"])
+
+
+def test_tail_loss_requires_surviving_baseline_rows(tmp_path):
+    result = _loss_case(tmp_path, _rows(1, 5, base="12:30"), tolerance=900)
+    assert result["tolerated_tail_loss"] is None
+    assert not result["ok"]
