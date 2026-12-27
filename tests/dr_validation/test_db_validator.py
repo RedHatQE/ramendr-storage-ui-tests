@@ -405,3 +405,96 @@ def test_compare_tpcc_counts_still_flags_lost_orders() -> None:
     assert compare_tpcc_counts(before, after) == [
         "orders: row count decreased 900 -> 890"
     ]
+
+
+def _rows(start: int, end: int, base: str = "12:00") -> list[dict]:
+    return [
+        {
+            "seq": i,
+            "committed_at": f"2026-06-15T{base}:{i:02d}.000Z",
+            "hostname": "edgenode-0",
+            "source": "db_audit",
+        }
+        for i in range(start, end + 1)
+    ]
+
+
+def _loss_case(tmp_path: Path, after_records: list[dict], tolerance: float):
+    before_records = _rows(1, 20)
+    full = {
+        "customer": 3000,
+        "orders": 900,
+        "warehouse": 1,
+        "district": 10,
+        "stock": 100_000,
+        "item": 100_000,
+        "order_line": 0,
+        "new_order": 0,
+        "history": 0,
+    }
+    before = tmp_path / "before.json"
+    after = tmp_path / "after.json"
+    _write_snapshot(before, _snapshot(before_records, tpcc=full))
+    _write_snapshot(after, _snapshot(after_records, tpcc={**full, "orders": 850}))
+    return validate_snapshot_file(
+        after,
+        before_path=before,
+        interval=10.0,
+        cutoff_utc="2026-06-15T12:00:21.000Z",
+        tail_loss_tolerance_seconds=tolerance,
+    )
+
+
+def test_tail_loss_is_strict_by_default(tmp_path: Path) -> None:
+    after = _rows(1, 14) + _rows(15, 16, base="12:30")
+    payload = _loss_case(tmp_path, after, tolerance=0.0)
+    assert payload["ok"] is False
+    assert payload["tolerated_tail_loss"] is None
+
+
+def test_tail_loss_within_tolerance_passes(tmp_path: Path) -> None:
+    after = _rows(1, 14) + _rows(15, 16, base="12:30")
+    payload = _loss_case(tmp_path, after, tolerance=900.0)
+    assert payload["ok"] is True
+    assert payload["missing_count"] == 0
+    assert payload["tpcc_regressions"] == []
+    assert payload["tolerated_tail_loss"]["lost_rows"] == 6
+    assert payload["rpo_from_cutoff_seconds"] == 6.0
+
+
+def test_tail_loss_older_than_tolerance_still_fails(tmp_path: Path) -> None:
+    after = _rows(1, 14) + _rows(15, 16, base="12:30")
+    payload = _loss_case(tmp_path, after, tolerance=5.0)
+    assert payload["ok"] is False
+    assert payload["tolerated_tail_loss"] is None
+
+
+def test_hole_in_the_middle_is_never_tolerated(tmp_path: Path) -> None:
+    after = _rows(1, 9) + _rows(12, 20)
+    payload = _loss_case(tmp_path, after, tolerance=900.0)
+    assert payload["ok"] is False
+    assert payload["tolerated_tail_loss"] is None
+
+
+def test_cross_disk_skips_audit_heuristic_only_when_tail_loss_is_tolerated() -> None:
+    dual = {"dual_disk": True, "audit_tablespace": "ramendr_os"}
+    row = {
+        "committed_at": "2026-06-15T12:00:10.000Z",
+        "hostname": "edgenode-0",
+        "source": "db_audit",
+    }
+    before = _snapshot(
+        [{"seq": 10, **row}],
+        tpcc={"orders": 900, "order_line": 0, "new_order": 0, "history": 0},
+        storage=dual,
+    )
+    after = _snapshot(
+        [{"seq": 4, **row}],
+        tpcc={"orders": 950, "order_line": 5, "new_order": 20, "history": 2},
+        storage=dual,
+    )
+    assert compare_cross_disk_coherence(before, after)
+    assert compare_cross_disk_coherence(before, after, tail_loss_tolerated=True) == []
+
+    cleared = _snapshot([{"seq": 4, **row}], storage={"dual_disk": False})
+    assert compare_cross_disk_coherence(before, cleared, tail_loss_tolerated=True)

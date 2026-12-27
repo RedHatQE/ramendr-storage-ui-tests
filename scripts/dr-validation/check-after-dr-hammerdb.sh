@@ -111,6 +111,11 @@ else
     compare_args=()
     [[ -n "$before_file" ]] && compare_args+=(--compare "$before_file")
     [[ -n "$CUTOFF_UTC" ]] && compare_args+=(--cutoff-utc "$CUTOFF_UTC")
+    # Off by default. When on, losing only the newest writes (younger than the RPO
+    # limit before DR initiation) is expected of asynchronous replication and passes.
+    if [[ "${DR_VALIDATION_ALLOW_TAIL_LOSS:-0}" == "1" ]]; then
+      compare_args+=(--tail-loss-tolerance "$MAX_RPO_SECONDS")
+    fi
 
     if ! python3 -m ramendr_dr_validation.db_validator "$after_file" \
       --interval "$INTERVAL" \
@@ -122,7 +127,7 @@ else
     fi
 
     if [[ -f "$validate_json" ]]; then
-      read -r estimated_rpo missing_count gap_exceeded cutoff_rpo cutoff_exceeded tpcc_issues cross_disk_issues < <(
+      read -r estimated_rpo missing_count gap_exceeded cutoff_rpo cutoff_exceeded tpcc_issues cross_disk_issues tail_lost < <(
         python3 - "$validate_json" "$MAX_RPO_SECONDS" <<'PY'
 import sys
 from pathlib import Path
@@ -137,7 +142,8 @@ cutoff_rpo = int(cutoff_val) if cutoff_val is not None else -1
 cutoff_exceeded = 1 if (cutoff_val is not None and cutoff_rpo > max_rpo) else 0
 tpcc_issues = len(data.get("tpcc_regressions") or [])
 cross_disk_issues = len(data.get("cross_disk_inconsistencies") or [])
-print(estimated, missing, gap_exceeded, cutoff_rpo, cutoff_exceeded, tpcc_issues, cross_disk_issues)
+tail = data.get("tolerated_tail_loss") or {}
+print(estimated, missing, gap_exceeded, cutoff_rpo, cutoff_exceeded, tpcc_issues, cross_disk_issues, tail.get("lost_rows", 0))
 PY
       )
       if [[ "$gap_exceeded" == "1" ]]; then
@@ -161,6 +167,8 @@ PY
           result="FAIL"
           notes="missing baseline audit sequences=${missing_count}"
           overall_fail=1
+        elif [[ "$tail_lost" != "0" ]]; then
+          notes="tail loss tolerated: ${tail_lost} newest row(s) lost, oldest ${cutoff_rpo}s before DR <= ${MAX_RPO_SECONDS}s"
         elif [[ "$cutoff_rpo" != "-1" ]]; then
           notes="cutoff RPO ${cutoff_rpo}s <= ${MAX_RPO_SECONDS}s (gap RPO ${estimated_rpo}s)"
         else

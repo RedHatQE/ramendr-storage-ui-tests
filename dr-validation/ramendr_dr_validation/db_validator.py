@@ -155,8 +155,15 @@ def _last_audit_timestamp(snapshot: dict) -> datetime | None:
         return None
 
 
-def compare_cross_disk_coherence(before: dict, after: dict) -> list[str]:
+def compare_cross_disk_coherence(
+    before: dict, after: dict, *, tail_loss_tolerated: bool = False
+) -> list[str]:
     """Detect split-brain DR where only one disk's data appears to have survived.
+
+    With ``tail_loss_tolerated`` the audit sequence and timestamp comparisons are
+    skipped: losing the newest writes lowers the audit sequence while the workload,
+    restarted on the new primary, keeps raising the TPC-C counters, which is not a
+    data-disk-only recovery. The dual-disk metadata check still applies.
 
     For dual-disk HammerDB (TPC-C on the data disk, audit on the OS disk), both sides
     should advance together under normal load. A large delta on one side with no
@@ -175,6 +182,8 @@ def compare_cross_disk_coherence(before: dict, after: dict) -> list[str]:
             "cross-disk: baseline snapshot had dual_disk=True but after snapshot "
             "omits or clears dual_disk metadata"
         )
+        return inconsistencies
+    if tail_loss_tolerated:
         return inconsistencies
 
     before_seq = _last_audit_seq(before)
@@ -304,6 +313,62 @@ def rpo_from_cutoff_seconds(
     return (cutoff_dt - last_ts).total_seconds()
 
 
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def tolerated_tail_loss(
+    before_records: list[AuditRecord],
+    after_records: list[AuditRecord],
+    cutoff_raw: str,
+    tolerance_seconds: float,
+) -> dict | None:
+    """Describe baseline rows lost at the newest end of the log, if tolerable.
+
+    Asynchronous DR loses the writes made since the last replicated snapshot, so a
+    failover taken with live writers is expected to lose the newest rows. That is
+    tolerated only when every lost row is newer than every surviving row (a tail,
+    never a hole in the middle) and the oldest lost row is no older than the
+    tolerance before the DR initiation time. The returned RPO is the age of the
+    oldest lost row, which is the real exposure; it replaces the age of the last
+    surviving row, which grows without bound while no writer is running.
+
+    A row survives only if both its sequence number and its commit time match: the
+    new primary reuses sequence numbers for the rows it writes after the failover.
+    Returns None when nothing was lost, when the tolerance is off, or when the loss
+    is not tolerable (the caller then keeps the strict checks).
+    """
+    if tolerance_seconds <= 0 or not cutoff_raw or not before_records:
+        return None
+    try:
+        cutoff_s = (
+            cutoff_raw if not cutoff_raw.endswith("Z") else cutoff_raw[:-1] + "+00:00"
+        )
+        cutoff_dt = _utc(datetime.fromisoformat(cutoff_s))
+    except (ValueError, TypeError):
+        return None
+    survivors = {(r.seq, _utc(r.timestamp)) for r in after_records}
+    lost = [r for r in before_records if (r.seq, _utc(r.timestamp)) not in survivors]
+    if not lost:
+        return None
+    surviving_seqs = [
+        r.seq for r in before_records if (r.seq, _utc(r.timestamp)) in survivors
+    ]
+    if any(r.seq < max(surviving_seqs, default=0) for r in lost):
+        return None
+    oldest = min(_utc(r.timestamp) for r in lost)
+    rpo_seconds = (cutoff_dt - oldest).total_seconds()
+    if rpo_seconds > tolerance_seconds:
+        return None
+    return {
+        "lost_rows": len(lost),
+        "oldest_lost_at": oldest.isoformat(),
+        "newest_lost_at": max(_utc(r.timestamp) for r in lost).isoformat(),
+        "rpo_seconds": rpo_seconds,
+        "tolerance_seconds": tolerance_seconds,
+    }
+
+
 def require_positive_interval(interval: float) -> None:
     """Reject non-positive intervals used for RPO upper-bound math."""
     if interval <= 0:
@@ -316,6 +381,7 @@ def validate_snapshot_file(
     before_path: Path | None = None,
     interval: float,
     cutoff_utc: str = "",
+    tail_loss_tolerance_seconds: float = 0.0,
 ) -> dict:
     """Validate one after snapshot, optionally comparing to a baseline snapshot."""
     require_positive_interval(interval)
@@ -331,6 +397,7 @@ def validate_snapshot_file(
     missing_count = 0
     report.tpcc_regressions = []
     baseline_missing = False
+    tail_loss = None
     if before_path is not None:
         if not before_path.is_file():
             baseline_missing = True
@@ -348,15 +415,29 @@ def validate_snapshot_file(
                 dict(before_snapshot.get("tpcc") or {}),
                 report.tpcc_counts,
             )
+            tail_loss = tolerated_tail_loss(
+                before_records,
+                records,
+                cutoff_utc,
+                tail_loss_tolerance_seconds,
+            )
             report.cross_disk_inconsistencies = compare_cross_disk_coherence(
                 before_snapshot,
                 snapshot,
+                tail_loss_tolerated=tail_loss is not None,
             )
+            if tail_loss is not None:
+                # Only the newest writes were lost, within the RPO tolerance: the
+                # shorter audit log and the lower TPC-C counts are that same loss.
+                missing_count = 0
+                report.tpcc_regressions = []
     report.tpcc_regressions.extend(validate_tpcc_populated(report.tpcc_counts))
 
     max_gap = report.max_seq_gap()
     estimated_rpo = max_gap * interval if max_gap > 0 else 0.0
     cutoff_rpo = rpo_from_cutoff_seconds(records, cutoff_utc)
+    if tail_loss is not None:
+        cutoff_rpo = tail_loss["rpo_seconds"]
 
     payload = {
         **asdict(report),
@@ -365,6 +446,7 @@ def validate_snapshot_file(
         "rpo_from_cutoff_seconds": cutoff_rpo,
         "comparison": comparison,
         "missing_count": missing_count,
+        "tolerated_tail_loss": tail_loss,
         "ok": report.ok and missing_count == 0 and not baseline_missing,
     }
     return payload
@@ -390,6 +472,13 @@ def main(argv: list[str] | None = None) -> int:
         help="DR initiation timestamp (ISO-8601) for cutoff-based RPO",
     )
     parser.add_argument(
+        "--tail-loss-tolerance",
+        type=float,
+        default=0.0,
+        help="Tolerate loss of only the newest writes, up to this many seconds "
+        "before DR initiation (0 = strict, the default)",
+    )
+    parser.add_argument(
         "-o", "--output", type=Path, help="Write validation JSON report"
     )
     args = parser.parse_args(argv)
@@ -405,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
         before_path=args.compare,
         interval=args.interval,
         cutoff_utc=args.cutoff_utc,
+        tail_loss_tolerance_seconds=args.tail_loss_tolerance,
     )
     text = json.dumps(payload, indent=2)
     if args.output:
