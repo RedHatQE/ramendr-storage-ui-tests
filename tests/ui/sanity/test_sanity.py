@@ -126,6 +126,11 @@ _CLEANUP_TIMEOUT_SECONDS = float(
     )
 )
 # One switch gates every automatic full wipe and classified stuck-PVC deletion.
+# The recovery script waits up to RAMENDR_RECOVERY_PVC_RELEASE_SECONDS (default 420)
+# for Ramen to release the claims, so it needs more than the generic cleanup limit.
+_RECOVERY_CLEANUP_TIMEOUT_SECONDS = (
+    float(os.getenv("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "420")) + 600
+)
 _PRESERVE_REPLICAS = os.getenv("RAMENDR_SANITY_PRESERVE_REPLICAS", "0").lower() in {
     "1",
     "true",
@@ -803,6 +808,7 @@ def _run_cleanup_non_primary_cluster(
     recovery_vrg: str | None = None,
     expected_source_cluster: str | None = None,
     deadline: float | None = None,
+    timeout_seconds: float | None = None,
 ):
     """Run non-primary cleanup script (auto-confirm) after DR action-needed.
 
@@ -838,7 +844,10 @@ def _run_cleanup_non_primary_cluster(
         raise ValueError(
             "Sanity cannot authorize a namespace-wide wipe; use VRG-scoped recovery"
         )
-    cleanup_timeout = _bounded_timeout(_CLEANUP_TIMEOUT_SECONDS, deadline)
+    cleanup_limit = (
+        _CLEANUP_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    )
+    cleanup_timeout = _bounded_timeout(cleanup_limit, deadline)
     repo_root = _repo_root()
     script_path = repo_root / "scripts" / "cleanup-gitops-vms-non-primary.sh"
     assert script_path.exists(), f"Cleanup script not found: {script_path}"
@@ -903,6 +912,16 @@ def _run_cleanup_non_primary_cluster(
                 )
     except subprocess.TimeoutExpired as exc:
         if deadline is not None:
+            if recovery_vrg and deadline - time.monotonic() > 0:
+                # Observed 2026-12-27: the recovery script waits for Ramen to
+                # release the claims and hit its own time limit while most of the
+                # failover budget was left. That must not end the whole wait.
+                # The script only marks claims for deletion and is safe to re-run.
+                raise AssertionError(
+                    "PVCs are still Terminating: the storage recovery script "
+                    f"reached its {cleanup_limit:.0f}s limit while Ramen was still "
+                    "releasing the claims; retrying within the failover budget"
+                ) from exc
             raise _ReleaseDeadlineExpired("cleanup exceeded release budget") from exc
         stdout = exc.stdout or ""
         stderr = exc.stderr or ""
@@ -1523,6 +1542,7 @@ def _full_wipe_if_workload_gone(
         recovery_vrg=drpc_name,
         expected_source_cluster=expected_source_cluster,
         deadline=deadline,
+        timeout_seconds=_RECOVERY_CLEANUP_TIMEOUT_SECONDS,
     )
     return True
 
@@ -1556,6 +1576,7 @@ def _try_full_wipe_for_stuck_vrg(
         recovery_vrg=drpc_name,
         expected_source_cluster=expected_source_cluster,
         deadline=deadline,
+        timeout_seconds=_RECOVERY_CLEANUP_TIMEOUT_SECONDS,
     )
     return True
 

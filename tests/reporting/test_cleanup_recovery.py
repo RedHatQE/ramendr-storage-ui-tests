@@ -286,6 +286,43 @@ def test_cleanup_timeout_kills_process_group(recovery, monkeypatch):
     assert timeouts == [1] and killed == [(123, s.signal.SIGKILL)]
 
 
+def test_recovery_script_timeout_is_retried_not_treated_as_expired_budget(
+    recovery, monkeypatch
+):
+    """A recovery script timeout with budget left must not end the failover wait."""
+    clock = recovery[0]
+    clock[0] = 0
+    seen = []
+
+    class Process:
+        pid = 321
+        returncode = -9
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def communicate(self, **kw):
+            if "timeout" in kw:
+                seen.append(kw["timeout"])
+                raise subprocess.TimeoutExpired("mock", kw["timeout"])
+            return "", ""
+
+    monkeypatch.setattr(s.subprocess, "Popen", lambda *a, **kw: Process())
+    monkeypatch.setattr(s.os, "killpg", lambda *a: None)
+    with pytest.raises(AssertionError, match="PVCs are still Terminating"):
+        ORIGINAL_HELPERS["_run_cleanup_non_primary_cluster"](
+            skip_pvcs=True,
+            recovery_vrg="gitops-vm-protection",
+            expected_source_cluster="ocp-primary",
+            deadline=1800,
+            timeout_seconds=1020,
+        )
+    assert seen == [1020]
+
+
 def test_shared_preservation_control_gates_all_full_wipes(recovery, monkeypatch):
     monkeypatch.setattr(s, "_ALLOW_FULL_WIPE", True)
     monkeypatch.setattr(s, "_PRESERVE_REPLICAS", True)
