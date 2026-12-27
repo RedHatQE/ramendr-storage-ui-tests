@@ -422,20 +422,20 @@ def _rows(start: int, end: int, base: str = "12:00") -> list[dict]:
 def _loss_case(tmp_path: Path, after_records: list[dict], tolerance: float):
     before_records = _rows(1, 20)
     full = {
-        "customer": 3000,
-        "orders": 900,
+        "customer": 30000,
+        "orders": 30900,
         "warehouse": 1,
         "district": 10,
         "stock": 100_000,
         "item": 100_000,
-        "order_line": 0,
+        "order_line": 155000,
         "new_order": 0,
-        "history": 0,
+        "history": 30500,
     }
     before = tmp_path / "before.json"
     after = tmp_path / "after.json"
     _write_snapshot(before, _snapshot(before_records, tpcc=full))
-    _write_snapshot(after, _snapshot(after_records, tpcc={**full, "orders": 850}))
+    _write_snapshot(after, _snapshot(after_records, tpcc={**full, "orders": 30850}))
     return validate_snapshot_file(
         after,
         before_path=before,
@@ -514,7 +514,11 @@ def test_tail_loss_does_not_waive_static_table_loss(tmp_path, table):
     _loss_case(tmp_path, _rows(1, 14), tolerance=900)
     path = tmp_path / "after.json"
     snapshot = json.loads(path.read_text())
-    snapshot["tpcc"][table] -= 1
+    before_path = tmp_path / "before.json"
+    before = json.loads(before_path.read_text())
+    before["tpcc"][table] += 10
+    snapshot["tpcc"][table] = before["tpcc"][table] - 1
+    _write_snapshot(before_path, before)
     _write_snapshot(path, snapshot)
     result = validate_snapshot_file(
         path,
@@ -525,10 +529,61 @@ def test_tail_loss_does_not_waive_static_table_loss(tmp_path, table):
     )
     assert result["tolerated_tail_loss"] is not None
     assert not result["ok"]
-    assert any(issue.startswith(table + ":") for issue in result["tpcc_regressions"])
+    assert (
+        f"{table}: row count decreased {before['tpcc'][table]} -> {snapshot['tpcc'][table]}"
+        in result["tpcc_regressions"]
+    )
 
 
 def test_tail_loss_requires_surviving_baseline_rows(tmp_path):
     result = _loss_case(tmp_path, _rows(1, 5, base="12:30"), tolerance=900)
     assert result["tolerated_tail_loss"] is None
     assert not result["ok"]
+
+
+@pytest.mark.parametrize(
+    "table,floor", [("orders", 30000), ("order_line", 150000), ("history", 30000)]
+)
+@pytest.mark.parametrize("warehouses", [1, 2])
+def test_tail_loss_cannot_waive_build_time_rows(tmp_path, table, floor, warehouses):
+    _loss_case(tmp_path, _rows(1, 14), tolerance=900)
+    before_path, after_path = tmp_path / "before.json", tmp_path / "after.json"
+    before, after = (
+        json.loads(before_path.read_text()),
+        json.loads(after_path.read_text()),
+    )
+    for snapshot in (before, after):
+        snapshot["tpcc"].update(
+            warehouse=warehouses,
+            orders=30000 * warehouses + 100,
+            order_line=150000 * warehouses + 100,
+            history=30000 * warehouses + 100,
+        )
+    before["tpcc"][table] = floor * warehouses + 100
+    after["tpcc"][table] = floor * warehouses - 1
+    _write_snapshot(before_path, before)
+    _write_snapshot(after_path, after)
+    result = validate_snapshot_file(
+        after_path,
+        before_path=before_path,
+        interval=10,
+        cutoff_utc="2026-06-15T12:00:21Z",
+        tail_loss_tolerance_seconds=900,
+    )
+    assert result["tolerated_tail_loss"] is not None
+    assert not result["ok"]
+    assert any(
+        issue.startswith(table + ":") and "build-time floor" in issue
+        for issue in result["tpcc_regressions"]
+    )
+
+
+@pytest.mark.parametrize(
+    "table,floor", [("orders", 30000), ("order_line", 150000), ("history", 30000)]
+)
+def test_tail_loss_waives_only_post_build_increment(table, floor):
+    before = {"warehouse": 2, table: floor * 2 + 100}
+    after = {"warehouse": 2, table: floor * 2}
+    assert compare_tpcc_counts(before, after)
+    assert compare_tpcc_counts(before, after, tail_loss_tolerated=True) == []
+    assert compare_tpcc_counts({table: 100}, {table: 99}, tail_loss_tolerated=True)

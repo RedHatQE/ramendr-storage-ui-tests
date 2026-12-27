@@ -1,5 +1,6 @@
 """Exercise the gate with disposable oc/aws commands, without cluster access."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -16,6 +17,8 @@ with (root / "calls").open("a") as f:
     f.write(pathlib.Path(sys.argv[0]).name + " " + " ".join(args) + "\n")
 mode = os.environ.get("MOCK_MODE", "ok")
 if pathlib.Path(sys.argv[0]).name == "aws":
+    if "get-object" in args and mode == "replacement-regresses":
+        (root / "replaced").unlink()
     if "delete-object" in args and mode == "delete-error":
         sys.exit(255)
     if "head-object" in args:
@@ -26,12 +29,15 @@ if pathlib.Path(sys.argv[0]).name == "aws":
             sys.exit(254 if mode == "missing" else 255)
     sys.exit(0)
 if "delete" in args:
-    assert (root / "backup/pending-vgrc").read_text().strip() == "old-vgrc"
+    state = json.loads((root / "backup/pending-vgrc").read_text())
+    assert (state["old_vgrc"], state["vgr_name"], state["vgr_uid"], state["phase"]) == ("old-vgrc", "our-vgr", "original", "delete-pending")
     assert "--all" not in args and "our-vgr" in args
+    if mode == "vgr-delete-error":
+        sys.exit(1)
     (root / "replaced").touch()
     sys.exit(0)
 if "drpc" in args:
-    print("Deployed||True|2026-12-28T00:00:00Z" if (root / "replaced").exists() else "Deployed||False|")
+    print("Deployed||True|2026-12-28T00:00:00Z" if (root / "replaced").exists() or (root / "healthy").exists() else "Deployed||False|")
 elif "ramen-hub-operator-config" in args:
     if mode == "bad-config":
         print("{broken yaml")
@@ -59,7 +65,14 @@ elif "volumegroupreplicationcontent" in args:
     print(json.dumps({"items": [{"metadata": {"name": "old-vgrc"}, "spec": {"volumeGroupReplicationRef": {"name": "our-vgr", "namespace": "gitops-vms", "uid": "original"}}}]}))
 elif "volumegroupreplication" in args:
     if "our-vgr" in args:
-        print("new-vgrc")
+        replaced = (root / "replaced").exists()
+        if mode == "replacement-read-error":
+            sys.exit(1)
+        if mode == "replacement-missing":
+            sys.exit(0)
+        uid = "replacement" if replaced and mode != "same-uid-new-content" else "original"
+        content = "new-vgrc" if replaced and mode != "replacement-old-content" else "old-vgrc"
+        print(json.dumps({"metadata": {"name": "our-vgr", "namespace": "gitops-vms", "uid": uid}, "spec": {"volumeGroupReplicationContentName": content}}))
     elif "json" in args:
         print(json.dumps({"items": [{"metadata": {"name": "our-vgr", "namespace": "gitops-vms", "uid": "original"}, "status": {"message": 'PersistentVolume "" not found'}}, {"metadata": {"name": "unrelated-vgr"}, "status": {}}]}))
     else:
@@ -67,6 +80,18 @@ elif "volumegroupreplication" in args:
 else:
     raise RuntimeError(args)
 """
+
+
+def _marker(phase="delete-pending"):
+    return {
+        "vgr_name": "our-vgr",
+        "vgr_uid": "original",
+        "old_vgrc": "old-vgrc",
+        "namespace": "gitops-vms",
+        "drpc": "gitops-vm-protection",
+        "drpc_namespace": "openshift-dr-ops",
+        "phase": phase,
+    }
 
 
 @pytest.fixture
@@ -141,7 +166,8 @@ def test_pending_cleanup_resumes_before_healthy_shortcut(gate, mode):
     assert result.returncode == 1
     if mode == "lookup-error":
         assert "aws s3api delete-object" not in calls
-    assert (root / "backup/pending-vgrc").read_text().strip() == "old-vgrc"
+    marker = json.loads((root / "backup/pending-vgrc").read_text())
+    assert marker["old_vgrc"] == "old-vgrc" and marker["phase"] == "s3-pending"
     assert (root / "replaced").exists()
     result, calls = run()
     assert result.returncode == 0, result.stdout + result.stderr
@@ -165,7 +191,7 @@ def test_check_only_keeps_pending_cleanup_and_blocks_success(gate):
     root, run = gate
     backup = root / "backup"
     backup.mkdir()
-    (backup / "pending-vgrc").write_text("old-vgrc\n")
+    (backup / "pending-vgrc").write_text(json.dumps(_marker()))
     (root / "replaced").touch()
     result, calls = run(check_only=True)
     assert result.returncode == 1
@@ -179,3 +205,95 @@ def test_check_only_reports_target_without_mutations(gate):
     assert result.returncode == 2, result.stdout + result.stderr
     assert " delete " not in calls and "aws " not in calls
     assert not (root / "backup").exists()
+
+
+def test_delete_failure_preserves_identity_and_blocks_cleanup_on_rerun(gate):
+    root, run = gate
+    result, calls = run("vgr-delete-error")
+    assert result.returncode == 1
+    path = root / "backup/pending-vgrc"
+    assert json.loads(path.read_text()) == _marker()
+    assert "aws " not in calls
+    # Even a Protected DRPC cannot authorize S3 deletion while the old UID lives.
+    (root / "healthy").touch()
+    result, calls = run()
+    assert result.returncode == 1 and "replacement" in result.stdout
+    assert json.loads(path.read_text()) == _marker()
+    assert calls.count(" delete volumegroupreplication ") == 1
+    assert "aws " not in calls
+
+
+@pytest.mark.parametrize(
+    "phase", ["delete-pending", "replacement-pending", "s3-pending"]
+)
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "replacement-old-content",
+        "replacement-missing",
+        "replacement-read-error",
+        "same-uid-new-content",
+    ],
+)
+def test_resume_requires_both_old_uid_gone_and_different_vgrc(gate, phase, mode):
+    root, run = gate
+    backup = root / "backup"
+    backup.mkdir()
+    marker = _marker(phase)
+    path = backup / "pending-vgrc"
+    path.write_text(json.dumps(marker))
+    (root / "replaced").touch()
+    result, calls = run(mode)
+    assert result.returncode == 1
+    assert json.loads(path.read_text()) == marker
+    assert "aws " not in calls
+    assert " delete " not in calls
+    # A later retry succeeds only after a verifiable replacement appears.
+    result, calls = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls.count("aws s3api delete-object") == 2
+    assert not path.exists()
+
+
+def test_legacy_name_only_marker_blocks_unverified_cleanup(gate):
+    root, run = gate
+    backup = root / "backup"
+    backup.mkdir()
+    path = backup / "pending-vgrc"
+    path.write_text("old-vgrc\n")
+    (root / "replaced").touch()
+    result, calls = run()
+    assert result.returncode == 1
+    assert "verify recovery manually" in result.stdout
+    assert path.read_text() == "old-vgrc\n"
+    assert "aws " not in calls
+
+
+@pytest.mark.parametrize(
+    "mode", ["replacement-missing", "same-uid-new-content", "replacement-old-content"]
+)
+def test_replacement_timeout_keeps_phase_and_never_deletes_s3(gate, mode):
+    root, run = gate
+    result, calls = run(mode)
+    assert result.returncode == 1, result.stdout + result.stderr
+    marker_path = root / "backup/pending-vgrc"
+    assert json.loads(marker_path.read_text()) == _marker("replacement-pending")
+    assert "aws " not in calls
+    result, calls = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls.count(" delete volumegroupreplication ") == 1
+    assert not marker_path.exists()
+
+
+def test_rechecks_replacement_immediately_before_s3_deletion(gate):
+    root, run = gate
+    result, calls = run("replacement-regresses")
+    assert result.returncode == 1
+    assert "aws s3api get-object" in calls
+    assert "aws s3api delete-object" not in calls
+    marker_path = root / "backup/pending-vgrc"
+    assert json.loads(marker_path.read_text()) == _marker("s3-pending")
+    (root / "replaced").touch()
+    result, calls = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not marker_path.exists()

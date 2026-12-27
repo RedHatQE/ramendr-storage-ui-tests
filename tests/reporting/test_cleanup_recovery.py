@@ -1063,6 +1063,11 @@ def test_stalled_demotion_retries_a_transient_ownership_refusal(recovery, monkey
         return True
 
     monkeypatch.setattr(s, "_try_full_wipe_for_stuck_vrg", refused_once)
+    monkeypatch.setattr(
+        s,
+        "_run_cleanup_non_primary_cluster",
+        lambda **kw: refused_once(**kw) if kw.get("recovery_vrg") else None,
+    )
     _release(page)
     assert len(attempts) == 2
 
@@ -1150,6 +1155,153 @@ def test_evaluate_shares_recovery_refusal_policy(
         return
     staged.evaluate({}, deadline=100)
     assert not staged.escalated and staged.refusals == 1
+    assert staged.scoped_recovery_pending
     clock[0] += 3
     staged.evaluate({}, deadline=100)
-    assert staged.escalated and len(calls) == 2
+    assert staged.escalated and len(calls) == 1
+    assert recovery[1][-1][1]["recovery_vrg"] == "test"
+
+
+@pytest.mark.parametrize("origin", ["evaluate", "recover_demotion_stall"])
+@pytest.mark.parametrize("retry_entry", ["evaluate", "recover_demotion_stall"])
+def test_pending_scoped_claims_never_reach_targeted_cleanup(
+    recovery, monkeypatch, origin, retry_entry
+):
+    clock, calls = recovery[:2]
+    staged = s._StagedCleanupRecovery("fake", "ocp-primary", "test")
+    monkeypatch.setattr(s, "_source_replication_gone", lambda *a, **kw: True)
+    monkeypatch.setattr(s, "_non_primary_vrg_demotion_stuck", lambda *a, **kw: True)
+    monkeypatch.setattr(s, "_demotion_awaits_pvc_deletion", lambda *a, **kw: False)
+
+    def pending(*a, **kw):
+        raise AssertionError("PVCs are still Terminating")
+
+    monkeypatch.setattr(s, "_try_full_wipe_for_stuck_vrg", pending)
+    if origin == "evaluate":
+        staged.classification_since = 0
+        clock[0] = 3
+        staged.evaluate({}, deadline=100)
+    else:
+        staged.recover_demotion_stall({}, deadline=100)
+        clock[0] = 1
+        staged.recover_demotion_stall({}, deadline=100)
+    assert staged.scoped_recovery_pending
+
+    def forbidden(**kw):
+        pytest.fail(
+            "pending scoped claims must not be reclassified for finalizer cleanup"
+        )
+
+    monkeypatch.setattr(s, "_list_stuck_pvcs_on_non_primary", forbidden)
+    retries = []
+    limit = s._DEMOTION_RECOVERY_MAX_REFUSALS + 1
+
+    def resume(**kw):
+        assert kw["recovery_vrg"] == "test" and kw["skip_pvcs"]
+        assert not kw.get("cleanup_stuck_pvcs")
+        retries.append(kw)
+        if len(retries) <= limit:
+            raise AssertionError("PVCs are still Terminating")
+
+    monkeypatch.setattr(s, "_run_cleanup_non_primary_cluster", resume)
+    for _ in range(limit):
+        clock[0] += 3
+        staged.reset_window()  # Progress must not erase the pending recovery phase.
+        getattr(staged, retry_entry)({}, deadline=100)
+        assert staged.scoped_recovery_pending and not staged.escalated
+    clock[0] += 3
+    getattr(staged, retry_entry)({}, deadline=100)
+    assert staged.escalated and not staged.scoped_recovery_pending
+    assert not calls
+
+
+@pytest.mark.parametrize("entry", ["evaluate", "recover_demotion_stall"])
+def test_kube_object_blocker_breaks_demotion_confirmation(recovery, monkeypatch, entry):
+    staged = s._StagedCleanupRecovery("fake", "ocp-primary", "test")
+    monkeypatch.setattr(s, "_source_replication_gone", lambda *a, **kw: True)
+    monkeypatch.setattr(s, "_non_primary_vrg_demotion_stuck", lambda *a, **kw: True)
+    monkeypatch.setattr(s, "_demotion_awaits_pvc_deletion", lambda *a, **kw: False)
+    wipes = []
+    monkeypatch.setattr(
+        s, "_try_full_wipe_for_stuck_vrg", lambda *a, **kw: wipes.append(1) or True
+    )
+    assert not staged.recover_demotion_stall({}, deadline=100)
+    assert staged.stall_polls == 1
+    getattr(staged, entry)(
+        {"protected_message": "Kube objects not ready"}, deadline=100
+    )
+    assert staged.stall_polls == 0
+    assert not staged.recover_demotion_stall({}, deadline=100)
+    assert not wipes
+    assert staged.recover_demotion_stall({}, deadline=100)
+    assert wipes == [1]
+
+
+@pytest.mark.parametrize("wait", ["failover", "relocate"])
+@pytest.mark.parametrize("change", ["signature", "clear"])
+def test_wait_window_changes_require_fresh_demotion_confirmation(
+    recovery, monkeypatch, wait, change
+):
+    clock, _, _, page, backend = recovery
+    _stalled_demotion(monkeypatch)
+    wipes = []
+    monkeypatch.setattr(
+        s,
+        "_try_full_wipe_for_stuck_vrg",
+        lambda *a, **kw: wipes.append(clock[0]) or True,
+    )
+
+    def read(**kw):
+        data = backend(**kw)
+        if change == "signature":
+            # Each of the first three qualifying polls has a different signature.
+            data["protected_message"] = f"step-{min(int(clock[0]), 2)}"
+        elif clock[0] == 1:
+            data["progression"] = "Reconciling"
+        return data
+
+    monkeypatch.setattr(s, "_get_drpc_protected_condition", read)
+    if wait == "relocate":
+        page.get_drpc_state = lambda name: {
+            "status": "Healthy" if clock[0] >= 6 else "Progressing",
+            "cluster": "ocp-primary",
+        }
+        _relocate(page)
+    else:
+        _release(page)
+    assert wipes == [3]
+
+
+def test_pending_recovery_retries_once_when_both_entry_points_poll(
+    recovery, monkeypatch
+):
+    clock = recovery[0]
+    staged = s._StagedCleanupRecovery("fake", "ocp-primary", "test")
+    staged._handle_recovery_refusal(
+        AssertionError("PVCs are still Terminating"), deadline=100
+    )
+    calls = []
+
+    def pending(**kw):
+        calls.append(kw)
+        raise AssertionError("PVCs are still Terminating")
+
+    monkeypatch.setattr(s, "_run_cleanup_non_primary_cluster", pending)
+    clock[0] += 3
+    staged.evaluate({}, deadline=100)
+    staged.recover_demotion_stall({}, deadline=100)
+    assert len(calls) == 1 and staged.scoped_recovery_pending
+
+
+@pytest.mark.parametrize("entry", ["evaluate", "recover_demotion_stall"])
+def test_pending_recovery_propagates_unrelated_failure(recovery, monkeypatch, entry):
+    staged = s._StagedCleanupRecovery("fake", "ocp-primary", "test")
+    staged.scoped_recovery_pending = True
+
+    def unsafe(**kw):
+        raise AssertionError("Claim is now mounted; refusing cleanup")
+
+    monkeypatch.setattr(s, "_run_cleanup_non_primary_cluster", unsafe)
+    with pytest.raises(AssertionError, match="now mounted"):
+        getattr(staged, entry)({}, deadline=100)
+    assert staged.scoped_recovery_pending and not staged.escalated

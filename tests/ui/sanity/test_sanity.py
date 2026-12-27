@@ -1807,9 +1807,12 @@ class _StagedCleanupRecovery:
         self.last_eval_at = float("-inf")
         self.stall_polls = 0
         self.refusals = 0
+        self.scoped_recovery_pending = False
+        self.last_scoped_attempt_at = float("-inf")
 
     def reset_window(self) -> None:
         self.classification_since = None
+        self.stall_polls = 0
 
     def recover_demotion_stall(
         self, backend: dict[str, str], *, deadline: float
@@ -1829,7 +1832,10 @@ class _StagedCleanupRecovery:
             or self.escalated
             or _drpc_blocker_is_kube_objects(backend)
         ):
+            self.stall_polls = 0
             return False
+        if self.scoped_recovery_pending:
+            return self._resume_scoped_recovery(deadline=deadline)
         if not (
             _gitops_workload_gone(self.kubeconfig, deadline=deadline)
             and (
@@ -1861,37 +1867,67 @@ class _StagedCleanupRecovery:
             return False
         return self.escalated
 
-    def _handle_recovery_refusal(self, exc: AssertionError, *, deadline: float) -> None:
+    def _resume_scoped_recovery(self, *, deadline: float) -> bool:
+        """Once scoped recovery starts, never downgrade to finalizer cleanup."""
         if (
-            not any(
-                marker in str(exc)
-                for marker in (
-                    "No claim instances can be proven",
-                    "PVCs are still Terminating",
-                )
+            time.monotonic() - self.last_scoped_attempt_at
+            < _STUCK_PVC_EVAL_INTERVAL_SECONDS
+        ):
+            return False
+        self.last_scoped_attempt_at = time.monotonic()
+        try:
+            _run_cleanup_non_primary_cluster(
+                skip_pvcs=True,
+                recovery_vrg=self.drpc_name,
+                expected_source_cluster=self.source_cluster,
+                deadline=deadline,
+                timeout_seconds=_RECOVERY_CLEANUP_TIMEOUT_SECONDS,
             )
-            or self.refusals >= _DEMOTION_RECOVERY_MAX_REFUSALS
+        except AssertionError as exc:
+            self._handle_recovery_refusal(exc, deadline=deadline)
+            return False
+        self.scoped_recovery_pending = False
+        self.escalated = True
+        return True
+
+    def _handle_recovery_refusal(self, exc: AssertionError, *, deadline: float) -> None:
+        waiting_for_ramen = "PVCs are still Terminating" in str(exc)
+        ownership_refusal = "No claim instances can be proven" in str(exc)
+        if (
+            not (waiting_for_ramen or ownership_refusal)
+            or (
+                not waiting_for_ramen
+                and self.refusals >= _DEMOTION_RECOVERY_MAX_REFUSALS
+            )
             or time.monotonic() >= deadline
         ):
             raise exc
+        # This state survives progress/window resets. A later classifier must not
+        # select these terminating claims for cleanup that strips finalizers.
+        self.scoped_recovery_pending = True
+        self.last_scoped_attempt_at = time.monotonic()
         self.refusals += 1
         self.stall_polls = 0
         reason = str(exc).split("stderr:", 1)[-1].strip()[:1500]
         print(
-            f"  Storage recovery refused ({self.refusals}/"
-            f"{_DEMOTION_RECOVERY_MAX_REFUSALS}); retrying on a later poll: {reason}"
+            f"  Scoped storage recovery pending; retrying within the DR deadline: {reason}"
         )
 
     def evaluate(self, backend: dict[str, str], *, deadline: float) -> None:
         now = time.monotonic()
+        if _drpc_blocker_is_kube_objects(backend):
+            self.stall_polls = 0
+            return
         if (
             _PRESERVE_REPLICAS
             or self.escalated
-            or _drpc_blocker_is_kube_objects(backend)
             or now - self.last_eval_at < _STUCK_PVC_EVAL_INTERVAL_SECONDS
         ):
             return
         self.last_eval_at = now
+        if self.scoped_recovery_pending:
+            self._resume_scoped_recovery(deadline=deadline)
+            return
         if not _gitops_workload_gone(self.kubeconfig, deadline=deadline):
             return
         stuck_pvcs = []

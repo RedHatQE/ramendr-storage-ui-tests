@@ -14,7 +14,8 @@
 # Every deleted S3 object is saved under ~/ramendr-backups first. No secret value
 # is ever printed. With --check-only nothing is changed.
 # A pending-vgrc marker in the stable backup directory survives failed runs;
-# cleanup resumes from it before Protected=True can authorize success.
+# It records the original VGR UID and recovery phase. Cleanup resumes only after
+# a different VGR UID references a new VGRC, before Protected can authorize success.
 set -uo pipefail
 
 CHECK_ONLY=0; [[ "${1:-}" == "--check-only" ]] && CHECK_ONLY=1
@@ -73,7 +74,8 @@ if seen != required:
 print("\n".join(rows))')" || fail "cannot decode/validate required S3 profiles; no remediation allowed"
 }
 
-s3_remove_old_vgrc() {   # $1 = old VGRC name
+s3_remove_old_vgrc() {   # $1 = old VGRC name; recovery identity loaded from marker
+  vgr_replacement_ready || fail "cannot remove S3 metadata before VGR replacement is verified ($PENDING_CLEANUP)"
   load_s3_profiles
   mkdir -p "$BACKUP_DIR" || fail "cannot create backup directory"
   local profile bucket endpoint secret cluster kc ca key lookup_error
@@ -93,6 +95,7 @@ s3_remove_old_vgrc() {   # $1 = old VGRC name
          aws s3api head-object --bucket "$bucket" --key "$key" --endpoint-url "$endpoint" 2>&1 >/dev/null)"; then
       AWS_ACCESS_KEY_ID="$akid" AWS_SECRET_ACCESS_KEY="$sak" AWS_CA_BUNDLE="$ca" AWS_DEFAULT_REGION=noobaa \
         aws s3api get-object --bucket "$bucket" --key "$key" --endpoint-url "$endpoint" "$BACKUP_DIR/$cluster-$1.json" >/dev/null || fail "backup of $1 from $cluster failed"
+      vgr_replacement_ready || fail "VGR replacement changed; leave active recovery metadata intact ($PENDING_CLEANUP)"
       AWS_ACCESS_KEY_ID="$akid" AWS_SECRET_ACCESS_KEY="$sak" AWS_CA_BUNDLE="$ca" AWS_DEFAULT_REGION=noobaa \
         aws s3api delete-object --bucket "$bucket" --key "$key" --endpoint-url "$endpoint" >/dev/null || fail "delete of $1 from $cluster failed"
       log "removed stale $1 from the $cluster S3 store (backup in $BACKUP_DIR)"
@@ -106,21 +109,69 @@ s3_remove_old_vgrc() {   # $1 = old VGRC name
   done <<< "$S3_PROFILES"
 }
 
+write_recovery_marker() {  # $1 = recovery phase; identities remain unchanged
+  mkdir -p "$BACKUP_DIR" || fail "cannot create recovery directory"
+  python3 -c '
+import json, sys
+name, uid, old, namespace, drpc, drpc_namespace, phase = sys.argv[1:]
+json.dump(dict(vgr_name=name, vgr_uid=uid, old_vgrc=old, namespace=namespace,
+               drpc=drpc, drpc_namespace=drpc_namespace, phase=phase), sys.stdout)
+print()
+' "$RECOVERY_VGR" "$RECOVERY_UID" "$RECOVERY_OLD" "$VM_NS" "$DRPC" "$DRPC_NS" "$1" > "$PENDING_CLEANUP.tmp" &&
+    mv "$PENDING_CLEANUP.tmp" "$PENDING_CLEANUP" || fail "cannot persist VGR recovery phase"
+}
+
+load_recovery_marker() {
+  local decoded
+  decoded="$(python3 -c '
+import json, re, sys
+with open(sys.argv[1]) as marker:
+    state = json.load(marker)
+if (state["namespace"], state["drpc"], state["drpc_namespace"]) != tuple(sys.argv[2:]):
+    raise ValueError("recovery marker belongs to another DRPC or namespace")
+fields = [state[k] for k in ("vgr_name", "vgr_uid", "old_vgrc", "phase")]
+if any(not isinstance(v, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", v) for v in fields):
+    raise ValueError("invalid recovery identity")
+if fields[-1] not in {"delete-pending", "replacement-pending", "s3-pending"}:
+    raise ValueError("invalid recovery phase")
+print("|".join(fields))
+' "$PENDING_CLEANUP" "$VM_NS" "$DRPC" "$DRPC_NS")" || fail "cannot decode VGR recovery identity in $PENDING_CLEANUP; leave the marker intact and verify recovery manually"
+  IFS='|' read -r RECOVERY_VGR RECOVERY_UID RECOVERY_OLD RECOVERY_PHASE <<< "$decoded"
+}
+
+vgr_replacement_ready() {
+  local current
+  current="$(oc --kubeconfig "$PRI_KC" get volumegroupreplication "$RECOVERY_VGR" -n "$VM_NS" --ignore-not-found -o json)" || return 1
+  printf '%s' "$current" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+if not raw.strip():
+    sys.exit(1)
+vgr = json.loads(raw)
+md = vgr["metadata"]
+content = vgr.get("spec", {}).get("volumeGroupReplicationContentName")
+if (md.get("name") != sys.argv[1] or md.get("namespace") != sys.argv[2]
+    or not md.get("uid") or md["uid"] == sys.argv[3] or md.get("deletionTimestamp")
+    or not isinstance(content, str) or not content or content == sys.argv[4]):
+    sys.exit(1)
+' "$RECOVERY_VGR" "$VM_NS" "$RECOVERY_UID" "$RECOVERY_OLD"
+}
+
 resume_s3_cleanup() {
   [[ -f "$PENDING_CLEANUP" ]] || return 0
-  local old
-  old="$(cat "$PENDING_CLEANUP")" || fail "cannot read pending VGRC cleanup"
-  [[ "$old" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || fail "invalid pending VGRC name"
+  load_recovery_marker
   if [[ $CHECK_ONLY -eq 1 ]]; then
-    fail "S3 cleanup pending for $old in $PENDING_CLEANUP; rerun without --check-only"
+    fail "VGR recovery pending ($RECOVERY_PHASE) in $PENDING_CLEANUP; rerun without --check-only"
   fi
-  s3_remove_old_vgrc "$old"
+  vgr_replacement_ready || fail "original VGR removal and replacement with a different VGRC are not verified ($RECOVERY_PHASE); recovery remains pending in $PENDING_CLEANUP"
+  write_recovery_marker s3-pending
+  s3_remove_old_vgrc "$RECOVERY_OLD"
   rm "$PENDING_CLEANUP" || fail "cannot clear pending S3 cleanup marker"
 }
 
 remedy() {
   load_s3_profiles
-  local groups claims vrg contents target vgr old
+  local groups claims vrg contents target vgr uid old
   groups="$(oc --kubeconfig "$PRI_KC" get volumegroupreplication -n "$VM_NS" -o json)" || fail "cannot read VGRs"
   claims="$(oc --kubeconfig "$PRI_KC" get pvc -n "$VM_NS" -o json)" || fail "cannot read PVCs"
   vrg="$(oc --kubeconfig "$PRI_KC" get volumereplicationgroup "$DRPC" -n "$DRPC_NS" -o json)" || fail "cannot read DRPC VRG"
@@ -140,24 +191,24 @@ for group in groups["items"]:
         continue
     matches = [c["metadata"]["name"] for c in contents["items"] if all(c.get("spec", {}).get("volumeGroupReplicationRef", {}).get(k) == md[k] for k in ("name", "namespace", "uid"))]
     if len(matches) == 1:
-        candidates.append((md["name"], matches[0]))
+        candidates.append((md["name"], md["uid"], matches[0]))
 if len(candidates) != 1:
     raise ValueError("expected one stalled VGR with DRPC-owned claims and a matching VGRC")
 print("|".join(candidates[0]))' "$groups" "$claims" "$vrg" "$contents" "$VM_NS")" || fail "cannot prove a unique DRPC-scoped remediation target"
-  IFS='|' read -r vgr old <<< "$target"
+  IFS='|' read -r vgr uid old <<< "$target"
   log "VGR $vgr is stuck on the missing-PV signature. Old VGRC: $old"
   if [[ $CHECK_ONLY -eq 1 ]]; then log "--check-only: would delete the VGR and remove $old from S3. Nothing changed."; return 0; fi
-  mkdir -p "$BACKUP_DIR" || fail "cannot create backup directory"
-  printf '%s\n' "$old" > "$PENDING_CLEANUP.tmp" &&
-    mv "$PENDING_CLEANUP.tmp" "$PENDING_CLEANUP" || fail "cannot persist pending VGRC cleanup"
-  oc --kubeconfig "$PRI_KC" delete volumegroupreplication "$vgr" -n "$VM_NS" --wait=true --timeout=300s || fail "VGR delete did not finish; cleanup marker: $PENDING_CLEANUP"
-  local new
+  RECOVERY_VGR="$vgr"; RECOVERY_UID="$uid"; RECOVERY_OLD="$old"
+  write_recovery_marker delete-pending
+  oc --kubeconfig "$PRI_KC" delete volumegroupreplication "$vgr" -n "$VM_NS" --wait=true --timeout=300s || fail "VGR delete did not finish; recovery marker: $PENDING_CLEANUP"
+  write_recovery_marker replacement-pending
+  local ready=0
   for _ in $(seq 1 30); do
-    new="$(oc --kubeconfig "$PRI_KC" get volumegroupreplication "$vgr" -n "$VM_NS" -o jsonpath='{.spec.volumeGroupReplicationContentName}' 2>/dev/null)"
-    [[ -n "$new" && "$new" != "$old" && "$new" != *" "* ]] && break; sleep 10
+    if vgr_replacement_ready; then ready=1; break; fi
+    sleep 10
   done
-  [[ -n "${new:-}" && "$new" != "$old" ]] || fail "Ramen did not recreate the VGRC within 5 min"
-  log "Ramen recreated the group as $new"
+  [[ $ready -eq 1 ]] || fail "Ramen did not recreate the VGR with a new UID and VGRC within 5 min; recovery marker: $PENDING_CLEANUP"
+  log "Ramen recreated $vgr with a new UID and VGRC"
   resume_s3_cleanup
 }
 

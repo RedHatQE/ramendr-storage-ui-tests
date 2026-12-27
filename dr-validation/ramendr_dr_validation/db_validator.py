@@ -126,6 +126,12 @@ def validate_audit_records(records: list[AuditRecord]) -> DbValidationReport:
 
 
 _TPCC_MUTABLE_COUNTERS = ("orders", "order_line", "new_order", "history")
+# Match the completed-build floors in hammerdb/install-on-vm.sh and run-autopilot.sh.
+_TPCC_BUILD_ROWS_PER_WAREHOUSE = {
+    "orders": 30_000,
+    "order_line": 150_000,
+    "history": 30_000,
+}
 
 
 def _last_audit_seq(snapshot: dict) -> int | None:
@@ -238,12 +244,16 @@ def compare_cross_disk_coherence(
 _TPCC_NON_MONOTONIC_TABLES = frozenset({"new_order"})
 
 
-def compare_tpcc_counts(before: dict[str, int], after: dict[str, int]) -> list[str]:
+def compare_tpcc_counts(
+    before: dict[str, int], after: dict[str, int], *, tail_loss_tolerated: bool = False
+) -> list[str]:
     """Return human-readable errors when a grow-only TPC-C table loses rows.
 
     ``new_order`` is excluded: TPC-C Delivery transactions delete from it, so it
     shrinks during normal operation. Loss of committed data still shows up in the
-    other tables, which only ever grow.
+    other tables, which only ever grow. Tolerated tail loss may roll transaction
+    counts back only as far as their build-time floor at the baseline warehouse
+    scale. Without a usable scale, retain the strict pre-DR baseline comparison.
     """
     regressions: list[str] = []
     for table, before_count in sorted(before.items()):
@@ -253,10 +263,26 @@ def compare_tpcc_counts(before: dict[str, int], after: dict[str, int]) -> list[s
         if after_count is None:
             regressions.append(f"{table}: missing after DR (had {before_count} rows)")
             continue
-        if after_count < before_count:
-            regressions.append(
-                f"{table}: row count decreased {before_count} -> {after_count}"
-            )
+        floor = None
+        warehouses = before.get("warehouse", 0)
+        if (
+            tail_loss_tolerated
+            and table in _TPCC_BUILD_ROWS_PER_WAREHOUSE
+            and isinstance(warehouses, int)
+            and warehouses > 0
+        ):
+            floor = _TPCC_BUILD_ROWS_PER_WAREHOUSE[table] * warehouses
+        minimum = before_count if floor is None else floor
+        if after_count < minimum:
+            if floor is not None:
+                regressions.append(
+                    f"{table}: {after_count} rows below build-time floor {floor} "
+                    f"(pre-DR baseline {before_count})"
+                )
+            else:
+                regressions.append(
+                    f"{table}: row count decreased {before_count} -> {after_count}"
+                )
     return regressions
 
 
@@ -349,7 +375,10 @@ def tolerated_tail_loss(
     surviving_seqs = [
         r.seq for r in before_records if (r.seq, _utc(r.timestamp)) in survivors
     ]
-    if not surviving_seqs or any(r.seq < max(surviving_seqs) for r in lost):
+    if not surviving_seqs:
+        return None
+    greatest_surviving_seq = max(surviving_seqs)
+    if any(r.seq < greatest_surviving_seq for r in lost):
         return None
     oldest = min(_utc(r.timestamp) for r in lost)
     rpo_seconds = (cutoff_dt - oldest).total_seconds()
@@ -422,17 +451,13 @@ def validate_snapshot_file(
                 tail_loss_tolerated=tail_loss is not None,
             )
             if tail_loss is not None:
-                # Recent OLTP tail loss can reduce append-only transaction tables,
-                # but cannot explain loss from the static TPC-C dataset.
+                # Preserve the static dataset and the transaction build-time rows;
+                # only the post-load increment can be explained by recent tail loss.
                 missing_count = 0
                 report.tpcc_regressions = compare_tpcc_counts(
-                    {
-                        table: count
-                        for table, count in (before_snapshot.get("tpcc") or {}).items()
-                        if table not in _TPCC_MUTABLE_COUNTERS
-                        or table not in report.tpcc_counts
-                    },
+                    dict(before_snapshot.get("tpcc") or {}),
                     report.tpcc_counts,
+                    tail_loss_tolerated=True,
                 )
     report.tpcc_regressions.extend(validate_tpcc_populated(report.tpcc_counts))
 
