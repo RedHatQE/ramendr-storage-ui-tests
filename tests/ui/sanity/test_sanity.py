@@ -63,7 +63,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -999,6 +999,80 @@ def _assert_managed_clusters_available():
 
     assert not failures, "ManagedCluster(s) not joined/available:\n" + "\n".join(
         f"  - {f}" for f in failures
+    )
+
+
+# The HammerDB writers start only minutes before the DR action. A failover started
+# before the first replication snapshot that contains their rows loses every row
+# written since the writers started, and the data check then reports the RPO as the
+# age of the last row written by an earlier run (observed 2026-12-27: ~49 min, with
+# the 4 minutes of new writes missing, which is inside the 5 minute RPO). So the DR
+# action waits for a sync taken after the writers are live.
+_SYNC_AFTER_LOAD_TIMEOUT_SECONDS = float(
+    os.getenv("RAMENDR_SANITY_SYNC_AFTER_LOAD_TIMEOUT_SECONDS", "1200")
+)
+_SYNC_AFTER_LOAD_MARGIN_SECONDS = 20.0
+_SYNC_AFTER_LOAD_POLL_SECONDS = 15.0
+
+
+def _drpc_last_group_sync_utc() -> datetime | None:
+    """DRPC status.lastGroupSyncTime as an aware UTC datetime, None if not set."""
+    result = subprocess.run(  # noqa: S603
+        [
+            "oc",
+            f"--kubeconfig={HUB_KUBECONFIG}",
+            "get",
+            "drplacementcontrol",
+            "gitops-vm-protection",
+            "-n",
+            "openshift-dr-ops",
+            "-o",
+            "jsonpath={.status.lastGroupSyncTime}",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=20,
+    )
+    value = result.stdout.strip()
+    if result.returncode != 0 or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _wait_for_sync_after_load(
+    load_ready_utc: datetime, *, timeout_seconds: float | None = None
+) -> None:
+    """Block until a replication sync newer than the live HammerDB writers exists."""
+    limit = (
+        _SYNC_AFTER_LOAD_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    )
+    needed = load_ready_utc + timedelta(seconds=_SYNC_AFTER_LOAD_MARGIN_SECONDS)
+    deadline = time.monotonic() + limit
+    last = None
+    while True:
+        last = _drpc_last_group_sync_utc()
+        if last is not None and last >= needed:
+            print(
+                f"  Replication sync {last.isoformat()} is newer than the live "
+                f"HammerDB writers ({load_ready_utc.isoformat()}); DR can start."
+            )
+            return
+        if time.monotonic() >= deadline:
+            break
+        print(
+            f"  Waiting for a replication sync after the writers went live "
+            f"(lastGroupSyncTime={last.isoformat() if last else None}, "
+            f"need >= {needed.isoformat()})."
+        )
+        time.sleep(_SYNC_AFTER_LOAD_POLL_SECONDS)
+    pytest.fail(
+        f"No replication sync newer than {needed.isoformat()} within {limit:.0f}s "
+        f"(lastGroupSyncTime={last.isoformat() if last else None}). Starting DR now "
+        "would lose the new writes and break the RPO check; replication is lagging."
     )
 
 
@@ -2594,6 +2668,7 @@ class TestUiSanity:
             f"stderr:\n{started.stderr}"
         )
         _wait_until_hammerdb_oltp_ready(tmp_path / "hammerdb-oltp")
+        _wait_for_sync_after_load(datetime.now(timezone.utc))
 
     def test_sanity_disaster_recovery_ui(self, page):
         """Sanity DR UI walkthrough after smoke: reach DR view and verify actions."""
