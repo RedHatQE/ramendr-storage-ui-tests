@@ -283,7 +283,21 @@ def explain_unowned_claims(vrg, namespace, claims):
     return "; ".join(parts)
 
 
-def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.sleep):
+def recover_vrg_storage(
+    name,
+    vrg_namespace,
+    namespace,
+    request,
+    sleep=time.sleep,
+    *,
+    recovery_state=None,
+    resume=False,
+):
+    """Recover a demoted VRG, retaining exact authorization across timed retries."""
+    if resume and (not recovery_state or not Path(recovery_state).is_file()):
+        raise CleanupError(
+            "Recovery authorization is missing; a fresh stall decision is required"
+        )
     group = request("GET", "/apis/ramendr.openshift.io")
     if not group:
         raise CleanupError("Cannot discover the triggering VRG")
@@ -292,6 +306,20 @@ def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.slee
     vrg = request("GET", vrg_path)
     if not vrg or not vrg["metadata"].get("uid"):
         raise CleanupError("Cannot identify the triggering VRG")
+
+    authorization = None
+    if recovery_state and Path(recovery_state).exists():
+        authorization = json.loads(Path(recovery_state).read_text())
+        if authorization["vrg"] != [
+            name,
+            vrg_namespace,
+            namespace,
+            vrg["metadata"]["uid"],
+            vrg.get("spec"),
+        ]:
+            raise CleanupError(
+                "Authorized VRG identity/spec changed; refusing recovery"
+            )
 
     def guard_vrg():
         current_vrg = request("GET", vrg_path)
@@ -327,6 +355,12 @@ def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.slee
             "ramendr.openshift.io/cleanup-vrg-uid"
         ) != vrg["metadata"]["uid"]:
             raise CleanupError("PV is not selected for this VRG instance")
+        ref = volume.get("spec", {}).get("claimRef") or {}
+        if (
+            authorization is not None
+            and [ref.get("name"), ref.get("uid")] not in authorization["claims"]
+        ):
+            raise CleanupError("PV claim is outside the authorized recovery")
 
     claims = request(
         "GET", f"/api/v1/namespaces/{quote(namespace, safe='')}/persistentvolumeclaims"
@@ -338,6 +372,41 @@ def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.slee
             md = claim["metadata"]
             selected.append({k: md[k] for k in ("name", "uid", "resourceVersion")})
             scoped.append(claim)
+    if recovery_state:
+        identity = [
+            name,
+            vrg_namespace,
+            namespace,
+            vrg["metadata"]["uid"],
+            vrg.get("spec"),
+        ]
+        if authorization is None:
+            authorized_claims = {(s["name"], s["uid"]) for s in selected}
+            volumes = request("GET", "/api/v1/persistentvolumes")
+            for volume in volumes["items"]:
+                labels = volume["metadata"].get("labels") or {}
+                ref = volume.get("spec", {}).get("claimRef") or {}
+                if (
+                    ref.get("namespace") == namespace
+                    and labels.get("ramendr.openshift.io/cleanup-vrg-uid")
+                    == vrg["metadata"]["uid"]
+                    and labels.get("ramendr.openshift.io/cleanup-selected") == "true"
+                    and ref.get("name")
+                    and ref.get("uid")
+                    and labels.get("ramendr.openshift.io/cleanup-claim-uid")
+                    == ref["uid"]
+                ):
+                    authorized_claims.add((ref["name"], ref["uid"]))
+            authorization = {
+                "vrg": identity,
+                "claims": [list(item) for item in sorted(authorized_claims)],
+            }
+            # Persist before the first mutation; every retry reuses this selection.
+            with Path(recovery_state).open("x") as state:
+                json.dump(authorization, state)
+        allowed = {tuple(item) for item in authorization["claims"]}
+        if any((s["name"], s["uid"]) not in allowed for s in selected):
+            raise CleanupError("Authorized claim identities changed; refusing recovery")
     if not selected:
         volumes = request("GET", "/api/v1/persistentvolumes")
         pending = []
@@ -358,6 +427,9 @@ def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.slee
                     }
                 )
         if not pending:
+            if authorization is not None and authorization["claims"]:
+                guard_vrg()
+                return
             raise CleanupError(
                 "No claim instances can be proven to belong to this VRG; operator storage cleanup required. "
                 + explain_unowned_claims(vrg, namespace, claims["items"])
@@ -461,8 +533,17 @@ def recover_vrg_storage(name, vrg_namespace, namespace, request, sleep=time.slee
     pvs = []
     for volume in volumes["items"]:
         ref = volume.get("spec", {}).get("claimRef") or {}
-        if (ref.get("namespace"), ref.get("name"), ref.get("uid")) in identities:
-            md = volume["metadata"]
+        md = volume["metadata"]
+        previously_selected = (
+            ref.get("namespace") == namespace
+            and (md.get("labels") or {}).get("ramendr.openshift.io/cleanup-vrg-uid")
+            == vrg["metadata"]["uid"]
+        )
+        if (
+            ref.get("namespace"),
+            ref.get("name"),
+            ref.get("uid"),
+        ) in identities or previously_selected:
             pvs.append(
                 {
                     "name": md["name"],
@@ -667,7 +748,12 @@ def main():
         with proxy(args.kubeconfig, args.work_dir) as request:
             if args.recover_vrg:
                 recover_vrg_storage(
-                    args.recover_vrg, args.vrg_namespace, args.namespace, request
+                    args.recover_vrg,
+                    args.vrg_namespace,
+                    args.namespace,
+                    request,
+                    recovery_state=os.environ.get("RAMENDR_RECOVERY_STATE_FILE"),
+                    resume=os.environ.get("RAMENDR_RECOVERY_RESUME") == "1",
                 )
             elif args.selected_pvs:
                 cleanup_selected_pvs(selected, args.namespace, request)

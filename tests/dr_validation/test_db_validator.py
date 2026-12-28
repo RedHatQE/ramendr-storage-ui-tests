@@ -587,3 +587,24 @@ def test_tail_loss_waives_only_post_build_increment(table, floor):
     assert compare_tpcc_counts(before, after)
     assert compare_tpcc_counts(before, after, tail_loss_tolerated=True) == []
     assert compare_tpcc_counts({table: 100}, {table: 99}, tail_loss_tolerated=True)
+
+
+@pytest.mark.parametrize("tolerance", [float("nan"), float("inf"), float("-inf"), -1.0])
+def test_nonfinite_or_negative_tail_tolerance_keeps_strict_checks(tmp_path, tolerance):
+    result = _loss_case(tmp_path, _rows(1, 14), tolerance)
+    assert result["tolerated_tail_loss"] is None
+    assert result["ok"] is False
+
+
+@pytest.mark.parametrize("cutoff", ["14", "18", "20"])
+def test_every_lost_timestamp_must_be_at_or_before_cutoff(tmp_path, cutoff):
+    _loss_case(tmp_path, _rows(1, 14), 900)
+    result = validate_snapshot_file(
+        tmp_path / "after.json",
+        before_path=tmp_path / "before.json",
+        interval=10,
+        cutoff_utc=f"2026-06-15T12:00:{cutoff}Z",
+        tail_loss_tolerance_seconds=900,
+    )
+    assert (result["tolerated_tail_loss"] is not None) == (cutoff == "20")
+    assert result["ok"] == (cutoff == "20")

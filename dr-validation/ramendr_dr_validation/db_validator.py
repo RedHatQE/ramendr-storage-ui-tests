@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -359,7 +360,12 @@ def tolerated_tail_loss(
     Returns None when nothing was lost, when the tolerance is off, or when the loss
     is not tolerable (the caller then keeps the strict checks).
     """
-    if tolerance_seconds <= 0 or not cutoff_raw or not before_records:
+    if (
+        not math.isfinite(tolerance_seconds)
+        or tolerance_seconds <= 0
+        or not cutoff_raw
+        or not before_records
+    ):
         return None
     try:
         cutoff_s = (
@@ -379,6 +385,8 @@ def tolerated_tail_loss(
         return None
     greatest_surviving_seq = max(surviving_seqs)
     if any(r.seq < greatest_surviving_seq for r in lost):
+        return None
+    if any(_utc(r.timestamp) > cutoff_dt for r in lost):
         return None
     oldest = min(_utc(r.timestamp) for r in lost)
     rpo_seconds = (cutoff_dt - oldest).total_seconds()

@@ -1214,11 +1214,13 @@ run_post_pattern_steps() {
 
   wait_for_convergence
   stabilize_windows_edge_vms
+  local protection_result=0
   if [[ "${SKIP_DR_VALIDATION:-0}" != "1" ]]; then
-    run_protection_gate || return 1
+    run_protection_gate || protection_result=$?
   fi
   setup_dr_validation
   show_status
+  [[ "$protection_result" -eq 0 ]] || return "$protection_result"
   log "Post-pattern deploy steps complete!"
 }
 

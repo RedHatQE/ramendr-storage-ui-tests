@@ -807,6 +807,8 @@ def _run_cleanup_non_primary_cluster(
     skip_pvcs: bool = False,
     cleanup_stuck_pvcs: bool = False,
     recovery_vrg: str | None = None,
+    recovery_state: str | None = None,
+    recovery_resume: bool = False,
     expected_source_cluster: str | None = None,
     deadline: float | None = None,
     timeout_seconds: float | None = None,
@@ -872,6 +874,12 @@ def _run_cleanup_non_primary_cluster(
         flags += f" --expected-cluster {shlex.quote(expected_source_cluster)}"
     cmd = f"printf 'yes\\n' | {shlex.quote(str(script_path))} {flags}"
     env = os.environ.copy()
+    env.pop("RAMENDR_RECOVERY_STATE_FILE", None)
+    env.pop("RAMENDR_RECOVERY_RESUME", None)
+    if recovery_resume:
+        env["RAMENDR_RECOVERY_RESUME"] = "1"
+    if recovery_state:
+        env["RAMENDR_RECOVERY_STATE_FILE"] = recovery_state
     env["KUBECONFIG"] = HUB_KUBECONFIG
     try:
         if deadline is None:
@@ -1309,8 +1317,11 @@ def _wait_for_relocate_secondary_cleared(
             needs_cleanup = backend_needs_cleanup or _relocate_needs_user_cleanup(
                 drpc_page, status
             )
+            if recovery.scoped_recovery_pending:
+                recovery._resume_scoped_recovery(deadline=deadline)
             if (
-                secondary_vms == []
+                not recovery.scoped_recovery_pending
+                and secondary_vms == []
                 and state["cluster"].strip() == "ocp-primary"
                 and not needs_cleanup
                 and (
@@ -1602,6 +1613,7 @@ def _full_wipe_if_workload_gone(
     expected_source_cluster: str,
     drpc_name: str = "gitops-vm-protection",
     deadline: float | None = None,
+    recovery_state: str | None = None,
 ) -> bool:
     """Opt in to storage recovery scoped to the triggering VRG.
 
@@ -1620,6 +1632,7 @@ def _full_wipe_if_workload_gone(
     _run_cleanup_non_primary_cluster(
         skip_pvcs=True,
         recovery_vrg=drpc_name,
+        recovery_state=recovery_state,
         expected_source_cluster=expected_source_cluster,
         deadline=deadline,
         timeout_seconds=_RECOVERY_CLEANUP_TIMEOUT_SECONDS,
@@ -1633,6 +1646,7 @@ def _try_full_wipe_for_stuck_vrg(
     *,
     expected_source_cluster: str,
     deadline: float | None = None,
+    recovery_state: str | None = None,
 ) -> bool:
     """Recover only proven source-replica storage for the stalled #2370 VRG.
 
@@ -1654,6 +1668,7 @@ def _try_full_wipe_for_stuck_vrg(
     _run_cleanup_non_primary_cluster(
         skip_pvcs=True,
         recovery_vrg=drpc_name,
+        recovery_state=recovery_state,
         expected_source_cluster=expected_source_cluster,
         deadline=deadline,
         timeout_seconds=_RECOVERY_CLEANUP_TIMEOUT_SECONDS,
@@ -1807,6 +1822,10 @@ class _StagedCleanupRecovery:
         self.last_eval_at = float("-inf")
         self.stall_polls = 0
         self.refusals = 0
+        self._authorization_dir = tempfile.TemporaryDirectory(
+            prefix="ramendr-recovery-"
+        )
+        self.recovery_state = str(Path(self._authorization_dir.name) / "selection.json")
         self.scoped_recovery_pending = False
         self.last_scoped_attempt_at = float("-inf")
 
@@ -1860,6 +1879,7 @@ class _StagedCleanupRecovery:
                 self.kubeconfig,
                 self.drpc_name,
                 expected_source_cluster=self.source_cluster,
+                recovery_state=self.recovery_state,
                 deadline=deadline,
             )
         except AssertionError as exc:
@@ -1880,6 +1900,8 @@ class _StagedCleanupRecovery:
                 skip_pvcs=True,
                 recovery_vrg=self.drpc_name,
                 expected_source_cluster=self.source_cluster,
+                recovery_state=self.recovery_state,
+                recovery_resume=True,
                 deadline=deadline,
                 timeout_seconds=_RECOVERY_CLEANUP_TIMEOUT_SECONDS,
             )
@@ -1891,7 +1913,13 @@ class _StagedCleanupRecovery:
         return True
 
     def _handle_recovery_refusal(self, exc: AssertionError, *, deadline: float) -> None:
-        waiting_for_ramen = "PVCs are still Terminating" in str(exc)
+        waiting_for_ramen = any(
+            message in str(exc)
+            for message in (
+                "PVCs are still Terminating",
+                "PV cleanup deferred until release",
+            )
+        )
         ownership_refusal = "No claim instances can be proven" in str(exc)
         if (
             not (waiting_for_ramen or ownership_refusal)
@@ -1959,11 +1987,13 @@ class _StagedCleanupRecovery:
                     self.kubeconfig,
                     self.drpc_name,
                     expected_source_cluster=self.source_cluster,
+                    recovery_state=self.recovery_state,
                     deadline=deadline,
                 ) or _full_wipe_if_workload_gone(
                     self.kubeconfig,
                     drpc_name=self.drpc_name,
                     expected_source_cluster=self.source_cluster,
+                    recovery_state=self.recovery_state,
                     deadline=deadline,
                 )
             except AssertionError as exc:
@@ -2006,7 +2036,9 @@ def _wait_for_failover_cleanup_release(
             progression = (
                 backend.get("progression") or backend.get("phase") or ""
             ).strip()
-            if progression.lower() in released:
+            if recovery.scoped_recovery_pending:
+                recovery._resume_scoped_recovery(deadline=deadline)
+            if progression.lower() in released and not recovery.scoped_recovery_pending:
                 _bounded_timeout(20, deadline)
                 print(f"  Failover released by Ramen (progression={progression!r}).")
                 return
@@ -2211,7 +2243,11 @@ def _wait_for_drpc_healthy_with_recovery(
     last_cleanup_at = 0.0
     cleanup_started_at: float | None = None
     cleanup_signature = None
-    full_wipe_attempted = False
+    recovery = _StagedCleanupRecovery(
+        _non_primary_kubeconfig_for(expected_cluster),
+        _non_primary_cluster_for(expected_cluster),
+        drpc_name,
+    )
     stuck_fallback = None
     if (
         allow_stuck_pvc_cleanup
@@ -2252,7 +2288,16 @@ def _wait_for_drpc_healthy_with_recovery(
             if remaining_ms > 0:
                 drpc_page.page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
             continue
-        if cluster == expected_cluster and status_lower == "healthy":
+        try:
+            if recovery.scoped_recovery_pending:
+                recovery._resume_scoped_recovery(deadline=deadline)
+        except _ReleaseDeadlineExpired:
+            break
+        if (
+            cluster == expected_cluster
+            and status_lower == "healthy"
+            and not recovery.scoped_recovery_pending
+        ):
             if backend["protected"] == "True":
                 phase = backend.get("phase", "")
                 # Settled phases: Relocated (after relocate) or Deployed (fresh/no action)
@@ -2294,15 +2339,21 @@ def _wait_for_drpc_healthy_with_recovery(
             elif (
                 cleanup_skip_pvcs
                 and not _drpc_blocker_is_kube_objects(backend)
-                and not full_wipe_attempted
+                and not recovery.escalated
+                and not recovery.scoped_recovery_pending
                 and (now - cleanup_started_at) >= _STUCK_PVC_NO_PROGRESS_SECONDS
             ):
-                if _try_full_wipe_for_stuck_vrg(
-                    _non_primary_kubeconfig_for(expected_cluster),
-                    drpc_name,
-                    expected_source_cluster=_non_primary_cluster_for(expected_cluster),
-                ):
-                    full_wipe_attempted = True
+                try:
+                    recovery.escalated = _try_full_wipe_for_stuck_vrg(
+                        recovery.kubeconfig,
+                        drpc_name,
+                        expected_source_cluster=recovery.source_cluster,
+                        deadline=deadline,
+                        recovery_state=recovery.recovery_state,
+                    )
+                except AssertionError as exc:
+                    recovery._handle_recovery_refusal(exc, deadline=deadline)
+                if recovery.escalated or recovery.scoped_recovery_pending:
                     last_cleanup_at = now
             if (now - last_cleanup_at) > 60:
                 print(
@@ -2311,13 +2362,14 @@ def _wait_for_drpc_healthy_with_recovery(
                 _run_cleanup_non_primary_cluster(
                     skip_pvcs=cleanup_skip_pvcs,
                     expected_source_cluster=_non_primary_cluster_for(expected_cluster),
+                    deadline=deadline,
                 )
                 last_cleanup_at = now
         else:
             cleanup_started_at = None
             cleanup_signature = None
 
-        if stuck_fallback is not None:
+        if stuck_fallback is not None and not recovery.scoped_recovery_pending:
             stable_for = stuck_fallback.note(
                 (
                     status_lower,

@@ -28,6 +28,35 @@ if pathlib.Path(sys.argv[0]).name == "aws":
             print("An error occurred (404) when calling the HeadObject operation: Not Found" if mode == "missing" else "endpoint unavailable", file=sys.stderr)
             sys.exit(254 if mode == "missing" else 255)
     sys.exit(0)
+if "proxy" in args:
+    import http.server, socketserver, subprocess
+    socket_path = next(a.split("=", 1)[1] for a in args if a.startswith("--unix-socket="))
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            if self.path == "/apis/replication.storage.openshift.io":
+                self.wfile.write(json.dumps({"preferredVersion": {"groupVersion": "replication.storage.openshift.io/v1alpha1"}}).encode())
+            else:
+                # The DELETE waiter sees the old instance disappear. Subsequent
+                # gate reads independently exercise replacement validation.
+                self.wfile.write(b'{"metadata": {"uid": "replacement"}}')
+        def do_DELETE(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body["preconditions"] == {"uid": "original"}
+            if mode == "delete-race":
+                (root / "replaced").touch()
+                code = 409
+            else:
+                code = 200 if subprocess.call([sys.executable, sys.argv[0], "delete", "volumegroupreplication", "our-vgr"]) == 0 else 500
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(b"{}")
+    with socketserver.UnixStreamServer(socket_path, Handler) as server:
+        server.serve_forever()
+    sys.exit(0)
 if "delete" in args:
     state = json.loads((root / "backup/pending-vgrc").read_text())
     assert (state["old_vgrc"], state["vgr_name"], state["vgr_uid"], state["phase"]) == ("old-vgrc", "our-vgr", "original", "delete-pending")
@@ -207,7 +236,7 @@ def test_check_only_reports_target_without_mutations(gate):
     assert not (root / "backup").exists()
 
 
-def test_delete_failure_preserves_identity_and_blocks_cleanup_on_rerun(gate):
+def test_delete_failure_preserves_identity_and_resumes_unstarted_delete(gate):
     root, run = gate
     result, calls = run("vgr-delete-error")
     assert result.returncode == 1
@@ -217,10 +246,10 @@ def test_delete_failure_preserves_identity_and_blocks_cleanup_on_rerun(gate):
     # Even a Protected DRPC cannot authorize S3 deletion while the old UID lives.
     (root / "healthy").touch()
     result, calls = run()
-    assert result.returncode == 1 and "replacement" in result.stdout
-    assert json.loads(path.read_text()) == _marker()
-    assert calls.count(" delete volumegroupreplication ") == 1
-    assert "aws " not in calls
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not path.exists()
+    assert calls.count(" delete volumegroupreplication ") == 2
+    assert calls.count("aws s3api delete-object") == 2
 
 
 @pytest.mark.parametrize(
@@ -245,7 +274,10 @@ def test_resume_requires_both_old_uid_gone_and_different_vgrc(gate, phase, mode)
     (root / "replaced").touch()
     result, calls = run(mode)
     assert result.returncode == 1
-    assert json.loads(path.read_text()) == marker
+    saved = json.loads(path.read_text())
+    assert {k: v for k, v in saved.items() if k != "phase"} == {
+        k: v for k, v in marker.items() if k != "phase"
+    }
     assert "aws " not in calls
     assert " delete " not in calls
     # A later retry succeeds only after a verifiable replacement appears.
@@ -297,3 +329,38 @@ def test_rechecks_replacement_immediately_before_s3_deletion(gate):
     result, calls = run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert not marker_path.exists()
+
+
+def test_vgr_replacement_between_selection_and_delete_is_untouched(gate):
+    root, run = gate
+    result, calls = run("delete-race")
+    assert result.returncode == 1
+    assert (root / "replaced").exists()
+    assert " delete volumegroupreplication " not in calls
+    assert "aws s3api delete-object" not in calls
+    assert json.loads((root / "backup/pending-vgrc").read_text()) == _marker()
+
+
+@pytest.mark.parametrize("gate_result", [0, 1])
+def test_redeploy_runs_bootstrap_and_status_even_when_protection_fails(gate_result):
+    redeploy = (GATE.parents[1] / "redeploy.sh").read_text()
+    function = redeploy.split("run_post_pattern_steps() {", 1)[1].split("\n}", 1)[0]
+    script = """
+wait_for_spoke_resilient_gitops() { return 0; }
+fix_spoke_golden_images_on_all_spokes() { :; }
+wait_for_convergence() { :; }
+stabilize_windows_edge_vms() { :; }
+run_protection_gate() { echo GATE; return "$1"; }
+setup_dr_validation() { echo BOOTSTRAP; }
+show_status() { echo STATUS; }
+log() { :; }
+""".replace('return "$1"', f"return {gate_result}")
+    script += "run_post_pattern_steps() {" + function + "\n}\nrun_post_pattern_steps\n"
+    result = subprocess.run(
+        ["bash", "-ec", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "SKIP_DR_VALIDATION": "0"},
+    )
+    assert result.returncode == gate_result
+    assert result.stdout.splitlines() == ["GATE", "BOOTSTRAP", "STATUS"]

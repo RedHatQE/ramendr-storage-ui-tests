@@ -157,11 +157,53 @@ if (md.get("name") != sys.argv[1] or md.get("namespace") != sys.argv[2]
 ' "$RECOVERY_VGR" "$VM_NS" "$RECOVERY_UID" "$RECOVERY_OLD"
 }
 
+delete_vgr_with_uid_precondition() (
+  # Keep the private Unix socket path below platform limits, even for long backups.
+  local work_dir
+  work_dir="$(mktemp -d /tmp/ramendr-gate.XXXXXX)" || return 1
+  trap 'rm -rf -- "$work_dir"' EXIT
+  python3 "$(dirname "${BASH_SOURCE[0]}")/../lib/delete_vgr.py" \
+    --kubeconfig "$PRI_KC" --work-dir "$work_dir" --namespace "$VM_NS" \
+    --name "$RECOVERY_VGR" --uid "$RECOVERY_UID"
+)
+
+wait_for_replacement() {
+  local _
+  for _ in $(seq 1 30); do
+    vgr_replacement_ready && return 0
+    sleep 10
+  done
+  return 1
+}
+
 resume_s3_cleanup() {
   [[ -f "$PENDING_CLEANUP" ]] || return 0
   load_recovery_marker
   if [[ $CHECK_ONLY -eq 1 ]]; then
     fail "VGR recovery pending ($RECOVERY_PHASE) in $PENDING_CLEANUP; rerun without --check-only"
+  fi
+  if [[ "$RECOVERY_PHASE" == "delete-pending" ]]; then
+    local current original
+    current="$(oc --kubeconfig "$PRI_KC" get volumegroupreplication "$RECOVERY_VGR" -n "$VM_NS" --ignore-not-found -o json)" || fail "cannot read pending VGR"
+    original="$(printf '%s' "$current" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+if not raw.strip():
+    print("absent")
+else:
+    obj = json.loads(raw)
+    if obj["metadata"]["uid"] == sys.argv[1]:
+        if obj.get("spec", {}).get("volumeGroupReplicationContentName") not in (None, "", sys.argv[2]):
+            raise ValueError("original VGR content changed")
+        print("original")
+    else:
+        print("replacement")
+' "$RECOVERY_UID" "$RECOVERY_OLD")" || fail "pending VGR identity/content cannot be verified"
+    if [[ "$original" == "original" ]]; then
+      delete_vgr_with_uid_precondition || fail "VGR delete did not finish; recovery marker: $PENDING_CLEANUP"
+    fi
+    write_recovery_marker replacement-pending
+    wait_for_replacement || fail "VGR replacement is not ready; recovery marker: $PENDING_CLEANUP"
   fi
   vgr_replacement_ready || fail "original VGR removal and replacement with a different VGRC are not verified ($RECOVERY_PHASE); recovery remains pending in $PENDING_CLEANUP"
   write_recovery_marker s3-pending
@@ -200,14 +242,9 @@ print("|".join(candidates[0]))' "$groups" "$claims" "$vrg" "$contents" "$VM_NS")
   if [[ $CHECK_ONLY -eq 1 ]]; then log "--check-only: would delete the VGR and remove $old from S3. Nothing changed."; return 0; fi
   RECOVERY_VGR="$vgr"; RECOVERY_UID="$uid"; RECOVERY_OLD="$old"
   write_recovery_marker delete-pending
-  oc --kubeconfig "$PRI_KC" delete volumegroupreplication "$vgr" -n "$VM_NS" --wait=true --timeout=300s || fail "VGR delete did not finish; recovery marker: $PENDING_CLEANUP"
+  delete_vgr_with_uid_precondition || fail "VGR delete did not finish; recovery marker: $PENDING_CLEANUP"
   write_recovery_marker replacement-pending
-  local ready=0
-  for _ in $(seq 1 30); do
-    if vgr_replacement_ready; then ready=1; break; fi
-    sleep 10
-  done
-  [[ $ready -eq 1 ]] || fail "Ramen did not recreate the VGR with a new UID and VGRC within 5 min; recovery marker: $PENDING_CLEANUP"
+  wait_for_replacement || fail "Ramen did not recreate the VGR with a new UID and VGRC within 5 min; recovery marker: $PENDING_CLEANUP"
   log "Ramen recreated $vgr with a new UID and VGRC"
   resume_s3_cleanup
 }
