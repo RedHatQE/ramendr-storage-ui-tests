@@ -18,7 +18,7 @@ PATTERN_VARIANTS="odf drpartner-s4 drpartner-minimal"
 : "${RAMENDR_NOVM_DRPOLICY:=5m-novm}"
 
 : "${UPSTREAM_REPO:=https://github.com/elsapassaro/ramendr-starter-kit.git}"
-: "${UPSTREAM_REF:=cf618b01ab203c5240a570848a452ea43f149464}"
+: "${UPSTREAM_REF:=01b7a90fe4939dbb28f18d3d5ded8957c107ab3c}"
 : "${UPSTREAM_BRANCH:=odf-4.22.13-rc}"
 
 _pv_log() {

@@ -219,6 +219,71 @@ def test_unknown_membership_fails_closed(proof):
     assert all(method == "GET" for method, _, _ in api.calls)
 
 
+def _discovered_app_vrg(api):
+    """A demoted VRG as seen in the field: negative-only selector, nothing tracked."""
+    api.vrg["status"]["state"] = "Unknown"
+    api.vrg["status"]["protectedPVCs"] = []
+    api.vrg["spec"]["pvcSelector"] = {
+        "matchExpressions": [
+            {
+                "key": "velero.io/exclude-from-backup",
+                "operator": "NotIn",
+                "values": ["true"],
+            }
+        ]
+    }
+    api.claims["replica"]["metadata"]["labels"].update(
+        {
+            "ramendr.openshift.io/consistency-group": "cg1",
+            "volumegroupreplication-owner": "vgr-cg1-dr",
+        }
+    )
+
+
+def test_vrg_recovery_accepts_ramen_group_labels_for_negative_only_selector():
+    api = StorageAPI()
+    _discovered_app_vrg(api)
+    recover_vrg_storage(
+        "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+    )
+    assert set(api.claims) == set(api.dvs) == set(api.volumes) == {"independent"}
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {"volumegroupreplication-owner": "vgr-cg1-dr"},
+        {"ramendr.openshift.io/consistency-group": "cg1"},
+        {
+            "ramendr.openshift.io/consistency-group": "cg1",
+            "volumegroupreplication-owner": "vgr-cg1-other-dr",
+        },
+        {
+            "ramendr.openshift.io/consistency-group": "cg1",
+            "volumegroupreplication-owner": "vgr-cg2-dr",
+        },
+    ],
+)
+def test_ramen_group_labels_must_match_this_vrg_exactly(labels):
+    api = StorageAPI()
+    _discovered_app_vrg(api)
+    api.claims["replica"]["metadata"]["labels"] = {"app": "dr", **labels}
+    with pytest.raises(CleanupError, match="proven to belong"):
+        recover_vrg_storage("dr", "openshift-dr-ops", "gitops-vms", api)
+    assert all(method == "GET" for method, _, _ in api.calls)
+
+
+def test_ramen_group_labels_do_not_override_an_excluding_selector():
+    api = StorageAPI()
+    _discovered_app_vrg(api)
+    api.claims["replica"]["metadata"]["labels"]["velero.io/exclude-from-backup"] = (
+        "true"
+    )
+    with pytest.raises(CleanupError, match="proven to belong"):
+        recover_vrg_storage("dr", "openshift-dr-ops", "gitops-vms", api)
+    assert all(method == "GET" for method, _, _ in api.calls)
+
+
 def prepare_selected_pv(api):
     del api.claims["replica"]
     pv = api.volumes["replica"]
@@ -302,3 +367,200 @@ def test_pv_resume_refuses_non_virt_pod_references_even_after_claim_disappears()
     with pytest.raises(CleanupError, match="referenced by a pod"):
         cleanup_selected_pvs(selected, "gitops-vms", api)
     assert all(method == "GET" for method, _, _ in api.calls)
+
+
+class HeldByRamenAPI(StorageAPI):
+    """A claim carries a protection finalizer until Ramen releases it."""
+
+    def __init__(self, release_after_polls=None):
+        super().__init__()
+        self.polls = 0
+        self.release_after = release_after_polls
+        self.claims["replica"]["metadata"]["finalizers"] = ["ramen-protection"]
+
+    def __call__(self, method, path, body=None, patch=False):
+        if path.endswith("/persistentvolumeclaims/replica"):
+            if method == "DELETE":
+                self.calls.append((method, path, deepcopy(body)))
+                self.claims["replica"]["metadata"]["deletionTimestamp"] = "now"
+                return {}
+            if (
+                method == "GET"
+                and "replica" in self.claims
+                and "deletionTimestamp" in self.claims["replica"]["metadata"]
+            ):
+                self.polls += 1
+                if self.release_after is not None and self.polls > self.release_after:
+                    del self.claims["replica"]
+                    self.volumes["replica"]["status"]["phase"] = "Released"
+                    return None
+        return super().__call__(method, path, body, patch)
+
+
+def test_recovery_waits_for_ramen_and_never_strips_pvc_finalizers():
+    api = HeldByRamenAPI(release_after_polls=3)
+    recover_vrg_storage(
+        "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+    )
+    assert "replica" not in api.claims
+    assert not [
+        1
+        for method, path, body in api.calls
+        if method == "PATCH"
+        and "/persistentvolumeclaims/" in path
+        and any(op.get("path") == "/metadata/finalizers" for op in body or [])
+    ]
+
+
+def test_recovery_fails_clearly_when_ramen_never_releases_the_claim(monkeypatch):
+    monkeypatch.setenv("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "15")
+    api = HeldByRamenAPI(release_after_polls=None)
+    with pytest.raises(CleanupError, match="PVCs are still Terminating"):
+        recover_vrg_storage(
+            "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+        )
+    assert api.claims["replica"]["metadata"]["finalizers"] == ["ramen-protection"]
+
+
+def test_recovery_reads_claims_after_last_release_sleep(monkeypatch):
+    monkeypatch.setenv("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "15")
+    api = HeldByRamenAPI(release_after_polls=3)
+    recover_vrg_storage(
+        "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+    )
+    assert "replica" not in api.claims
+
+
+@pytest.mark.parametrize("change", ["uid", "usage"])
+def test_final_release_read_preserves_identity_and_usage_checks(monkeypatch, change):
+    monkeypatch.setenv("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "15")
+    api = HeldByRamenAPI()
+    sleeps = []
+
+    def sleep(_):
+        sleeps.append(1)
+        if len(sleeps) == 3:
+            if change == "uid":
+                api.claims["replica"]["metadata"]["uid"] = "replacement"
+            else:
+                api.mounted.add("replica")
+
+    with pytest.raises(CleanupError, match="replaced|mounted"):
+        recover_vrg_storage("dr", "openshift-dr-ops", "gitops-vms", api, sleep=sleep)
+
+
+def test_partial_release_retry_cleans_previously_marked_pv_with_live_selected_claim():
+    api = StorageAPI()
+    # This PV's PVC disappeared during the previous attempt, while replica remains.
+    previous = deepcopy(api.volumes["replica"])
+    previous["metadata"].update(name="previous", uid="previous-pv")
+    previous["metadata"]["labels"] = {
+        "ramendr.openshift.io/cleanup-selected": "true",
+        "ramendr.openshift.io/cleanup-claim-uid": "previous-uid",
+        "ramendr.openshift.io/cleanup-vrg-uid": "vrg-uid",
+    }
+    previous["spec"]["claimRef"].update(name="previous", uid="previous-uid")
+    previous["status"]["phase"] = "Released"
+    api.volumes["previous"] = previous
+    recover_vrg_storage(
+        "dr", "openshift-dr-ops", "gitops-vms", api, sleep=lambda _: None
+    )
+    assert set(api.volumes) == {"independent"}
+
+
+@pytest.mark.parametrize("replacement", ["vrg", "claim"])
+def test_retry_rejects_replacement_authorization(tmp_path, monkeypatch, replacement):
+    api = StorageAPI()
+    state = tmp_path / "selection.json"
+
+    # A timeout after marking leaves the original selection available for retry.
+    def pending(*args, **kwargs):
+        raise CleanupError("PVCs are still Terminating")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("scripts.lib.cleanup_claims.cleanup_selected", pending)
+        with pytest.raises(CleanupError, match="Terminating"):
+            recover_vrg_storage(
+                "dr", "openshift-dr-ops", "gitops-vms", api, recovery_state=state
+            )
+    if replacement == "vrg":
+        api.vrg["metadata"]["uid"] = "replacement"
+    else:
+        api.claims["replica"]["metadata"]["uid"] = "replacement"
+    api.calls.clear()
+    with pytest.raises(CleanupError, match="[Aa]uthorized .*changed"):
+        recover_vrg_storage(
+            "dr", "openshift-dr-ops", "gitops-vms", api, recovery_state=state
+        )
+    assert all(method == "GET" for method, _, _ in api.calls)
+
+
+def test_resume_without_authorization_cannot_select_a_new_vrg(tmp_path):
+    api = StorageAPI()
+    with pytest.raises(CleanupError, match="fresh stall decision"):
+        recover_vrg_storage(
+            "dr",
+            "openshift-dr-ops",
+            "gitops-vms",
+            api,
+            recovery_state=tmp_path / "missing.json",
+            resume=True,
+        )
+    assert api.calls == []
+
+
+def test_partial_timeout_retry_finishes_all_marked_volumes(tmp_path, monkeypatch):
+    class SlowReleaseAPI(StorageAPI):
+        def __call__(self, method, path, body=None, patch=False):
+            if method == "DELETE" and "/persistentvolumeclaims/" in path:
+                name = path.rsplit("/", 1)[-1]
+                claim = self.claims[name]
+                assert all(
+                    claim["metadata"][k] == v for k, v in body["preconditions"].items()
+                )
+                claim["metadata"]["deletionTimestamp"] = "now"
+                self._bump(claim)
+                return {}
+            return super().__call__(method, path, body, patch)
+
+    api = SlowReleaseAPI()
+    api.claims["second"] = deepcopy(api.claims["replica"])
+    api.claims["second"]["metadata"].update(name="second", uid="second-uid")
+    api.volumes["second"] = deepcopy(api.volumes["replica"])
+    api.volumes["second"]["metadata"].update(name="second", uid="second-pv")
+    api.volumes["second"]["spec"]["claimRef"].update(name="second", uid="second-uid")
+    for name in ("replica", "second"):
+        api.claims[name]["metadata"].update(
+            ownerReferences=[], finalizers=["ramen-protection"]
+        )
+    monkeypatch.setenv("RAMENDR_RECOVERY_PVC_RELEASE_SECONDS", "0")
+    state = tmp_path / "selection.json"
+
+    def release(name):
+        if name not in api.claims:
+            return
+        assert api.claims[name]["metadata"]["finalizers"] == ["ramen-protection"]
+        del api.claims[name]
+        api.volumes[name]["status"]["phase"] = "Released"
+        api._bump(api.volumes[name])
+
+    with pytest.raises(CleanupError, match="still Terminating"):
+        recover_vrg_storage(
+            "dr",
+            "openshift-dr-ops",
+            "gitops-vms",
+            api,
+            sleep=lambda _: release("replica"),
+            recovery_state=state,
+        )
+    assert "second" in api.claims and "replica" in api.volumes
+    recover_vrg_storage(
+        "dr",
+        "openshift-dr-ops",
+        "gitops-vms",
+        api,
+        sleep=lambda _: release("second"),
+        recovery_state=state,
+        resume=True,
+    )
+    assert set(api.volumes) == {"independent"}
